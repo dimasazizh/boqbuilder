@@ -16,6 +16,7 @@ import pymupdf as pdf
 from revu import grid_scale, write_marks
 from annotations import collect
 from drawing_ocr import ocr_available, scan
+from legend import LEGEND, route_color, route_status
 
 
 def symbols(page, box, threshold):
@@ -195,6 +196,26 @@ class Desk(tk.Tk):
             ttk.Checkbutton(bar,text=title,variable=flag,command=self.draw).pack(side="left",padx=4)
         button("Trace pipe network",self.network)
         button("Review unresolved",self.review)
+        legend = ttk.Frame(self,padding=(8,3))
+        legend.pack(fill="x")
+        entries = []
+        for color,caption in LEGEND.values():
+            item = ttk.Frame(legend)
+            ttk.Label(item,text="●",foreground=color,font=("Segoe UI",13)).pack(side="left")
+            ttk.Label(item,text=caption,padding=(4,0,12,0)).pack(side="left")
+            entries.append(item)
+
+        def wrap_legend(event):
+            row = col = used = 0
+            for item in entries:
+                width = item.winfo_reqwidth()
+                if col and used+width>event.width-16:
+                    row += 1
+                    col = used = 0
+                item.grid(row=row,column=col,sticky="w")
+                col += 1
+                used += width
+        legend.bind("<Configure>",wrap_legend)
         self.notice = ttk.Label(self,padding=(10,2))
         self.notice.pack(side="bottom",fill="x")
         self.status = ttk.Label(self,padding=10,text="Open a drawing to start")
@@ -345,16 +366,14 @@ class Desk(tk.Tk):
         for i,(_,line,coords) in enumerate(self.marks):
             create = self.c.create_line if line else self.c.create_rectangle
             method = self.methods.get(self.marks[i])
-            color = {'unresolved':'#e29100','reference conflict':'#cf2784'}.get(method,'#008ade')
-            if method and ('leader' in method or 'callout' in method) and 'connected' not in method:
-                color = '#008451'
+            color = route_color(method,coords)
             create(*[v*self.z for v in coords],width=3,tags=("mark",str(i)),
                    **({"fill":color} if line else {"outline":"#ff451e"}))
         for label in self.labels:
-            color = '#b60052' if label.conflict or label.confidence<.8 else '#005f47'
+            color = LEGEND['conflict' if label.conflict else 'unresolved' if label.confidence<.8 else 'direct'][0]
             if self.show_leaders.get() and label.leader:
                 self.c.create_line(*[v*self.z for p in label.leader for v in p],
-                                   fill='#7940c9',width=2,arrow='last',tags='overlay')
+                                   fill='#536578',width=2,arrow='last',tags='overlay')
             if self.show_labels.get():
                 caption = f'{label.code} {label.size}'
                 if self.z>1:
@@ -407,7 +426,8 @@ class Desk(tk.Tk):
 
     def review(self):
         from sizing import CODES, PIPE
-        pending = [m for m in self.marks if self.methods.get(m) in ('unresolved','reference conflict')]
+        pending = [m for m in self.marks if m[1] and route_status(self.methods.get(m),m[2])
+                   in ('unresolved','conflict','connection')]
         if not pending:
             return messagebox.showinfo("Review","No flagged routes.")
         mark = pending[self.review_index%len(pending)]
@@ -418,11 +438,14 @@ class Desk(tk.Tk):
                              self.c.winfo_height()/(max(y)-min(y)+45)))
         self.render(z,(min(x)+max(x))*z/2-self.c.winfo_width()/2,
                     (min(y)+max(y))*z/2-self.c.winfo_height()/2)
-        self.c.create_line(*[v*z for v in coords],fill='#d02236',width=4,tags='overlay')
+        self.c.create_line(*[v*z for v in coords],fill='#172434',width=2,dash=(5,5),tags='overlay')
         code = CODES.get(subject)
         if PIPE.fullmatch(subject):
             code = PIPE.fullmatch(subject)[1]
-        self.notice.configure(text=f"{len(pending)} flagged · {subject} · {self.methods[mark]}")
+        reason = route_status(self.methods[mark],coords)
+        self.notice.configure(text=f"{len(pending)} flagged · {subject} · {LEGEND[reason][1]}")
+        if reason=='connection':
+            return
         if code in ('DR','CHWS/R'):
             size = simpledialog.askinteger("Review pipe",f"{subject} — diameter in mm (Cancel skips)",
                                            parent=self,minvalue=10,maxvalue=999)

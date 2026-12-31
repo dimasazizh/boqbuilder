@@ -5,6 +5,7 @@ import uuid
 from collections import defaultdict
 import pymupdf as pdf
 from sizing import fields, DUCT, PIPE
+from legend import route_color
 from pathlib import Path
 
 
@@ -121,9 +122,8 @@ def write_marks(page,marks,scale,templates,methods=None):
         if line:
             mark = page.add_polyline_annot(points)
             method = (methods or {}).get((subject,line,coords))
-            direct = method and ('leader' in method or 'callout' in method) and 'connected' not in method
-            mark.set_colors(stroke={'unresolved':(.9,.56,0),'reference conflict':(.81,.15,.52)}
-                            .get(method,(0,.52,.32) if direct else (0,.55,.9)))
+            rgb = bytes.fromhex(route_color(method,coords)[1:])
+            mark.set_colors(stroke=tuple(channel/255 for channel in rgb))
             value = sum(math.dist(a,b) for a,b in zip(points,points[1:]))*scale*.0254/72
             caption = f'{value:.2f} m'
             put(doc,mark.xref,IT='/PolyLineDimension',Measure=ref,MeasurementTypes=130,

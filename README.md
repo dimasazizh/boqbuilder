@@ -24,7 +24,7 @@ After source setup, use `.\.boq-env\Scripts\python.exe -m unittest` for tests. U
 2. Enable **Show labels** and **Show leaders**. Zoom in to see the recognition source and OCR score. Only engineering callouts are displayed. An OCR score measures text recognition, not whether the leader has been matched to the right pipe. OCR-only labels below 80% are excluded from assignments.
 3. Choose **Trace pipe network** for CHWS, CHWR and DR together. The tracer automatically detects text if needed. Use **Trace lines** instead for one layer. **Tower model** also uses detected labels, but repeated layouts can retain sizes from the reference floor. Undo a previous trace before trying another mode. Network tracing requires the tower's vector pipe layers, even if OCR can read a scan.
 4. A shared CHWS/R leader can size both supply and return. Branches stay separate. The tracer carries unambiguous sizes through bends and can fill a straight intervening segment when both neighboring mains agree. Crossings without an endpoint are not junctions.
-5. **Review unresolved** zooms to each flagged route. Enter a pipe diameter in mm or cancel to skip. The red highlight is temporary. Check the page scale and export the PDF and CSV. Overlays are for review only.
+5. **Review unresolved** zooms to each flagged route with a temporary dashed highlight. For size issues, enter a pipe diameter in mm or cancel to skip. For connection warnings, inspect the route geometry. Check the page scale and export the PDF and CSV. Overlays are for review only.
 
 For the manual benchmark, run `python validate_sizes.py --network` and `python validate_sizes.py --network --ocr` with the original #219 PDFs and the held-out JSON data prepared by learn.py. Compare floors.csv in outputs/size-validation-network and outputs/size-validation-network-ocr. These modes use the same geometry and bypass repeated-floor transfer. The full tower comparison is `python validate_sizes.py --ocr`. Each run refreshes its own report directory.
 
@@ -47,9 +47,10 @@ Open the matching tower drawing, choose Duct or Pipe and click **Tower model**. 
 
 The size reader targets the single-stroke lettering on this project's 0-MSP-VAC-TEXT layer. It matches duct sizes to nearby same-system runs. Pipe labels use leader endpoints when available and can carry along connected segments through two-way junctions. Repeated layouts retain the matching training subject even if a nearby label differs. The size source column in CSV identifies those cases.
 
-- Green shows direct callout or leader evidence. Blue includes connected runs and sizes transferred from a reference sheet. Check these against revision changes.
-- Magenta flags conflicts. A transferred reference may still have its original size. Conflicting network evidence leaves the size blank.
+- Green shows direct callout or leader evidence. Blue shows sizes inferred through connected runs. Gray covers manual lines and unconfirmed reference transfers.
+- Purple flags conflicts. A transferred reference may still have its original size. Conflicting network evidence leaves the size blank.
 - Orange shows unresolved routes with no inferred size. Check these before pricing.
+- Red flags a possible connection error when a traced route turns back by more than 135 degrees. Inspect the highlighted geometry before exporting.
 
 For rectangular ducts the subject supplies D1 and D2 in mm. The Revu formula calculates area in square metres as 2 × (D1 + D2) × measured metres × 1.15 / 1000. Pipe subjects supply System and Diameter. CD on the drawing becomes DR in the takeoff. Sized Polylengths leave unrelated comments and specifications blank. Each trade uses its own column layout. A drawing without definitions uses the matching extracted #219 schema in templates/. No held-out size values are used to assign predictions.
 
