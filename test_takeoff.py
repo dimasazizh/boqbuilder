@@ -1,0 +1,146 @@
+import tempfile
+import unittest
+from takeoff import pdf, symbols, centers, export, Path, csv, grid_scale
+from sizing import fields, assign, propagate, join_pipes, split_tees, pipe_routes, PIPE_LAYERS
+
+
+class TakeoffTests(unittest.TestCase):
+    @unittest.skipUnless(Path('test/test outputsxs.pdf').is_file(),'Local L41 export unavailable')
+    def test_l41_split_four_and_shared_leader(self):
+        from annotations import collect
+        with pdf.open('test/test outputsxs.pdf') as doc:
+            paths = [p for p in doc[0].get_cdrawings() if p.get('layer')=='0-MSP-VAC-TEXT']
+        labels = collect(paths)
+        self.assertTrue(any(l.code=='CHWS/R' and l.size=='40' and l.leader
+                            and 1200<l.x<1220 and 470<l.y<482 for l in labels))
+        rows = [['Chilled Water Pipe','0-MSP-VAC-CHWS',None,[(1080.4,515.2),(1317.1,515.2)]],
+                ['Chilled Water Pipe','0-MSP-VAC-CHWR',None,[(1083.1,518),(1320.6,518)]]]
+        self.assertEqual([s for s,_,_ in pipe_routes(rows,paths,labels)],['CHWS/R 40']*2)
+
+    def test_ocr_parsing(self):
+        from annotations import parse, collect
+        self.assertEqual(parse('CHWS/R Ø40'),('CHWS/R','40'))
+        self.assertEqual(parse('CD ⌀25 FA'),('DR','25'))
+        self.assertEqual(parse('SAD 350×250'),('SAD','350x250'))
+        self.assertIsNone(parse('FCU-41.02'))
+        boxes = [(10,20,40,27,'CHWS/R',.96),(43,20,59,27,'Ø40',.99),
+                 (10,20,59,27,'CHWS/R Ø40',.95)]
+        labels = collect([],boxes)
+        self.assertEqual([(l.code,l.size) for l in labels],[('CHWS/R','40')])
+
+    def test_separate_leader_strokes(self):
+        from annotations import collect
+        paths = [dict(layer='0-MSP-VAC-TEXT',items=[('l',a,b)]) for a,b in
+                 [((0,20),(55,20)),((55,20),(55,55))]]
+        labels = collect([],[(5,10,48,17,'CHWS/R Ø40',.98),(5,23,36,30,'CD Ø25',.94)])
+        from annotations import leader_graph, leader
+        graph,shelves = leader_graph(paths)
+        for label in labels:
+            label.leader = leader(label,graph,shelves)
+        rows = [[system,name,None,[(0,y),(100,y)]] for (name,system),y in zip(PIPE_LAYERS.items(),[40,44,49])]
+        routes = list(pipe_routes(rows,[],labels))
+        self.assertCountEqual([r[0] for r in routes],['CHWS/R 40','CHWS/R 40','DR 25'])
+
+    def test_label_conflict_not_assigned(self):
+        from annotations import collect
+        labels = collect([],[(0,0,30,7,'CD Ø25',.99),(0,0,30,7,'CD Ø32',.98)])
+        rows = [['Drain Pipe','0-MSP-VAC-DR',None,[(0,10),(50,10)]]]
+        self.assertEqual(list(pipe_routes(rows,[],labels))[0][1],'reference conflict')
+
+    def test_same_size_tee_and_elbow(self):
+        rows = list(split_tees([
+            ['Drain Pipe','DR',None,[(0,0),(20,0)]],
+            ['Drain Pipe','DR',None,[(10,0),(10,10)]],
+            ['Drain Pipe','DR',None,[(20,0),(20,10)]],
+        ]))
+        self.assertEqual(len(rows),4)
+        predictions = [('DR 25','leader',r[3]) for r in rows]
+        routes = list(join_pipes(rows,predictions))
+        self.assertEqual(len(routes),2)
+        self.assertIn([(0,0),(10,0),(20,0),(20,10)],[r[2] for r in routes])
+        predictions[-1] = ('DR 32','leader',rows[-1][3])
+        self.assertEqual(len(list(join_pipes(rows,predictions))),3)
+
+    @unittest.skipUnless(Path('test/test outputss.pdf').is_file(),'Local L41 drawing unavailable')
+    def test_l41_trace_reads_callout_and_turns_corner(self):
+        from takeoff import layers
+        with pdf.open('test/test outputss.pdf') as doc:
+            page = doc[0]
+            paths = page.get_cdrawings()
+            lines = layers(page,paths)
+            for name in ('0-MSP-VAC-CHWS','0-MSP-VAC-CHWR'):
+                rows = [[PIPE_LAYERS[name],name,None,[line[:2],line[2:]]] for line in sorted(lines[name])]
+                routes = list(pipe_routes(rows,paths))
+                self.assertTrue(any(s=='CHWS/R 32' and len(pts)>2 and
+                                    any(555<x<561 and 407<y<413 for x,y in pts)
+                                    for s,_,pts in routes),name)
+
+    def test_pipe_dashes(self):
+        from takeoff import layers
+        def stroke(layer,a,b):
+            return dict(layer='0-MSP-VAC-'+layer,type='s',items=[('l',a,b)])
+        paths = [stroke('DR',(0,5),(7.1,5)),stroke('DR',(14.2,5),(21.3,5)),
+                 stroke('DR',(35,5),(42,5)),stroke('CHWR',(2,0),(2,6.7)),
+                 stroke('CHWR',(2,10.1),(2,16.8))]
+        result = layers(None,paths)
+        self.assertEqual(result['0-MSP-VAC-DR'],{(0,5,21.3,5),(35,5,42,5)})
+        self.assertEqual(result['0-MSP-VAC-CHWR'],{(2,0,2,16.8)})
+
+    def test_sizes(self):
+        label,values = fields('SAD DI : 350x250',10)
+        self.assertEqual(label,'Supply Air Duct Double Insulation')
+        self.assertEqual(values[5:8],['350','250','13.80'])
+        self.assertEqual(fields('DR 25',1)[1][3:],['Drain','25'])
+        self.assertEqual(fields('CHWS/R 100',1)[1][3:],['Chilled Water','100'])
+        self.assertIsNone(fields('Supply Air Duct',1))
+        rows = [['Drain Pipe','DR 50',None,[(0,0),(10,0)]]]
+        self.assertEqual(list(assign('Pipe','CAD',rows,[]))[0][1],'unresolved')
+        self.assertEqual(list(assign('Pipe','L53',rows,[]))[0][0],'DR 50')
+
+    def test_tee_stops_diameter_transfer(self):
+        rows = [['Drain Pipe','DR',None,[a,b]] for a,b in [
+                ((0,0),(10,0)),((10,0),(10,10)),((10,10),(20,10)),((10,10),(10,20))]]
+        predictions = [('DR 25','leader',rows[0][3])]+[('Drain Pipe','unresolved',r[3]) for r in rows[1:]]
+        propagate(rows,predictions)
+        self.assertEqual([r[1] for r in predictions],['leader','connected','unresolved','unresolved'])
+
+    def test_grid(self):
+        doc = pdf.open()
+        page = doc.new_page()
+        paths = [dict(layer='S-GRID',items=[('l',(x,100),(x,600)) for x in (100,244,388)]
+                      + [('l',(100,y),(388,y)) for y in (100,600)])]
+        for x,y,value in [(136,72,'1270'),(208,72,'1270'),(316,72,'2540'),
+                          (172,300,'1815'),(316,300,'1815')]:
+            page.insert_text((x-11,y),value,fontsize=10)
+        self.assertEqual(grid_scale(page,paths)[0],50)
+        self.assertIsNone(grid_scale(page,[]))
+
+    def test_review_copy(self):
+        doc = pdf.open()
+        page = doc.new_page()
+        for x in (50,100,150):
+            page.draw_circle((x,50),6)
+            page.draw_line((x-6,50),(x+6,50))
+        page.add_rect_annot((10,10,20,20))
+        boxes = list(symbols(page,(42,42,58,58),.94))
+        self.assertEqual(len(boxes),3)
+        lines = list(centers([(10,90,82,90),(10,100,82,100)]))
+        self.assertEqual(lines,[(10,95,82,95)])
+        marks = [('Light',False,b) for b in boxes]+[('Tray',True,(10,95,46,95,46,131))]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder)/'review.pdf'
+            export(doc,0,marks,100,target)
+            with pdf.open(target) as copy:
+                sheet = copy[0]
+                self.assertEqual(len(list(sheet.annots())),4)
+                self.assertEqual(copy.xref_get_key(sheet.xref,'VP')[0],'array')
+                counts = list(sheet.annots(types=[6]))
+                self.assertEqual(copy.xref_get_key(counts[0].xref,'NumCounts')[1],'3')
+                self.assertEqual(copy.xref_get_key(counts[1].xref,'RT')[1],'/Group')
+                route = next(sheet.annots(types=[7]))
+                self.assertEqual(len(route.vertices),3)
+                self.assertEqual(copy.xref_get_key(route.xref,'IT')[1],'/PolyLineDimension')
+            with target.with_suffix('.csv').open(encoding='utf-8-sig') as f:
+                rows = list(csv.reader(f,delimiter=';'))
+                self.assertEqual(rows[-1][:3],['Tray','2.54','m'])
+        self.assertEqual(len(list(page.annots())),1)

@@ -1,0 +1,7 @@
+.deps/
+.build-venv/
+build/
+dist/
+samples/
+__pycache__/
+outputs/
