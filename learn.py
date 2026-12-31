@@ -1,9 +1,38 @@
 import json
 import re
+import os
 from takeoff import pdf, np, cv2, Path, csv, math
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / 'outputs/model'
+INPUT = ROOT/'samples/DWF'
+OUTPUT = ROOT/'outputs'
+MODEL = OUTPUT/'model'
+
+
+def drawing(trade,rev):
+    matches = [p for p in INPUT.iterdir() if p.is_file() and
+               trade.lower() in p.name.lower() and p.name.lower().endswith(f'#{rev}.pdf')]
+    if len(matches)!=1:
+        raise ValueError(f'Expected one *{trade}*#{rev}.pdf in {INPUT}, found {len(matches)}.')
+    return matches[0]
+
+
+def active_model():
+    home = os.environ.get('BOQ_MODEL_HOME')
+    if home:
+        pointer = Path(home)/'active.txt'
+        if pointer.is_file():
+            name = pointer.read_text(encoding='utf-8-sig').strip()
+            if re.fullmatch('[0-9a-f]{32}',name):
+                folder = pointer.parent/name/'model'
+                if folder.is_dir():
+                    return folder
+    return ROOT/'outputs/model'
+
+
+def progress(stage,done,total):
+    print(f'PROGRESS|{stage}|{done}|{total}',flush=True)
+
 TEST = {'L41','L46','L51','L56','L61','L66','L71','LMR','ROOF'}
 
 
@@ -26,16 +55,21 @@ def prepare():
     MODEL.mkdir(parents=True,exist_ok=True)
     for trade in ['Duct','Pipe']:
         for rev in [214,219]:
-            with pdf.open(next((ROOT/'samples/DWF').glob(f'*{trade}*#{rev}.pdf'))) as doc:
+            with pdf.open(drawing(trade,rev)) as doc:
                 for page in doc:
+                    progress(f'Reading {trade} #{rev}',page.number,len(doc))
                     label = page.get_label()
                     if (label in TEST)!=(rev==219):
                         continue
+                    if not label or any(c in label for c in '/\\:.') or any(ord(c)<32 for c in label):
+                        raise ValueError(f'Invalid page label on {trade} #{rev}, page {page.number+1}')
                     key = MODEL/f'{trade}-{rev}-{label}'
                     if key.with_suffix('.json').exists():
                         continue
-                    print(key.name,flush=True)
-                    assert cv2.imwrite(str(key.with_suffix('.png')),image(page))
+                    pixels = image(page)
+                    if pixels.shape != (1684,2384):
+                        raise ValueError(f'{trade} #{rev} {label} requires an aligned 2384 × 1684 pt drawing.')
+                    key.with_suffix('.png').write_bytes(cv2.imencode('.png',pixels)[1].tobytes())
                     key.with_suffix('.json').write_text(json.dumps(truth(page)))
 
 
@@ -78,7 +112,7 @@ def descriptor(img):
 def library(trade):
     bank = {}
     for key in sorted(MODEL.glob(f'{trade}-214-*.json')):
-        img = cv2.imread(str(key.with_suffix('.png')),0)
+        img = cv2.imdecode(np.fromfile(key.with_suffix('.png'),dtype=np.uint8),0)
         rows = json.loads(key.read_text())
         if rows:
             bank[key.stem.split('-')[-1]] = (descriptor(img),img,rows)
@@ -107,7 +141,8 @@ def candidates(bank,img,exclude=None):
 def train(trade,bank):
     # Leave each training floor out when generating route classification examples.
     xs,ys = [],[]
-    for label,(_,img,actual) in bank.items():
+    for i,(label,(_,img,actual)) in enumerate(bank.items()):
+        progress(f'Comparing {trade} floors',i,len(bank))
         _,rows,x = candidates(bank,img,label)
         reference = masks(actual)
         xs.append(x)
@@ -131,7 +166,10 @@ def train(trade,bank):
                         grow(ids[~left[:,i]],depth-1)]
         return float(labels.mean())
 
-    trees = [grow(rng.choice(len(y),len(y)),8) for _ in range(32)]
+    trees = []
+    for i in range(32):
+        progress(f'Training {trade} trees',i,32)
+        trees.append(grow(rng.choice(len(y),len(y)),8))
     (MODEL/f'{trade}.json').write_text(json.dumps(trees))
 
 
@@ -181,8 +219,9 @@ def cad_segments(page,trade):
 def fit_layers(trade):
     from collections import Counter,defaultdict
     scores = defaultdict(Counter)
-    with pdf.open(next((ROOT/'samples/DWF').glob(f'*{trade}*#214.pdf'))) as doc:
+    with pdf.open(drawing(trade,214)) as doc:
         for page in doc:
+            progress(f'Mapping {trade} layers',page.number,len(doc))
             if page.get_label() not in {'L42','L43','L47','L53','L62','L72'}:
                 continue
             reference = masks(truth(page))
@@ -207,8 +246,9 @@ def detect(trade,page,bank=None):
 
 def validate(trade,bank):
     results = []
-    with pdf.open(next((ROOT/'samples/DWF').glob(f'*{trade}*#219.pdf'))) as doc, pdf.open() as review:
+    with pdf.open(drawing(trade,219)) as doc, pdf.open() as review:
         for page in doc:
+            progress(f'Validating {trade}',page.number,len(doc))
             floor = page.get_label()
             if floor not in TEST:
                 continue
@@ -233,22 +273,48 @@ def validate(trade,bank):
                 found = sum(length(r)*overlap(r,pred) for r in a)
                 results.append([trade,floor,source,system,len(a),len(g),sum(r[2] for r in a),
                                 manual,auto,auto-manual,hit,found])
-        review.save(ROOT/f'outputs/{trade}-review.pdf',garbage=3,deflate=True)
+        review.save(OUTPUT/f'{trade}-review.pdf',garbage=3,deflate=True)
     return results
 
 
-if __name__=='__main__':
+def run_training(folder, destination):
+    """General project trainer used by the desktop and command line."""
+    from mep import run_training as train_project
+    return train_project(folder,destination)
+
+
+def train_legacy_tower(folder=None, destination=None):
+    global INPUT, OUTPUT, MODEL
+    if folder is not None:
+        INPUT = Path(folder)
+        OUTPUT = Path(destination)
+        MODEL = OUTPUT/'model'
+    for trade in ('Duct','Pipe'):
+        for rev in (214,219):
+            drawing(trade,rev)
     prepare()
     results = []
     for trade in ['Duct','Pipe']:
         bank = library(trade)
-        print(trade,len(bank),sum(len(r) for _,_,r in bank.values()),flush=True)
+        if len(bank)<2:
+            raise ValueError(f'{trade} needs at least two #214 floors with Revu polylength annotations.')
         train(trade,bank)
         fit_layers(trade)
         results.extend(validate(trade,bank))
-    with (ROOT/'outputs/comparison.csv').open('w',newline='',encoding='utf-8-sig') as f:
+    with (OUTPUT/'comparison.csv').open('w',newline='',encoding='utf-8-sig') as f:
         writer = csv.writer(f)
         writer.writerow('Trade Floor Reference System Manual_runs Auto_runs Revu_m Plan_m Auto_m Delta_plan_m Matched_auto_m Covered_plan_m Precision_pct Recall_pct'.split())
         for row in results:
             writer.writerow(row[:6]+[round(x,3) for x in row[6:]]+
                             [round(100*n/d,2) if d else '' for n,d in [(row[10],row[8]),(row[11],row[7])]])
+    progress('Finished',1,1)
+
+
+if __name__=='__main__':
+    import sys
+    if sys.argv[1:]==['--tower']:
+        train_legacy_tower()
+    elif len(sys.argv)==3:
+        run_training(*sys.argv[1:])
+    else:
+        raise SystemExit('Usage: learn.py TRAINING_FOLDER NEW_OUTPUT_FOLDER or learn.py --tower')

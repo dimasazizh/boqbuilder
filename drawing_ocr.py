@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 import cv2
@@ -77,20 +78,28 @@ def cad_batches(paths):
         yield mapping,image
 
 
+def model_folder():
+    if getattr(sys,'frozen',False):
+        return Path(sys._MEIPASS)/'ocr-models'
+    return Path(sysconfig.get_path('purelib'))/'rapidocr_onnxruntime/models'
+
+
 def ocr_available():
-    folder = (Path(sys._MEIPASS)/'ocr-models' if getattr(sys,'frozen',False)
-              else Path(sys.prefix)/'Lib/site-packages/rapidocr_onnxruntime/models')
-    return folder.is_dir()
+    return all(any(model_folder().glob(f'*{kind}*.onnx')) for kind in ('det','rec'))
 
 
 def backends(preference=None):
     config = Path(sys.executable).parent/'device.txt'
     default = config.read_text().strip() if getattr(sys,'frozen',False) and config.is_file() else 'auto'
     preference = (preference or os.environ.get('BOQ_OCR_DEVICE',default)).lower()
-    if sys.platform!='win32' or sys.getwindowsversion().build<26100:
+    if sys.platform=='darwin' and preference in ('auto','coreml'):
+        return ('coreml','cpu')
+    if sys.platform!='win32':
         return ('cpu',)
+    if preference in ('auto','winml') and sys.getwindowsversion().build<26100:
+        return ('dml','cpu')
     if preference in ('auto','winml'):
-        return ('nvidia','amd','intel','cpu')
+        return ('nvidia','amd','intel','dml','cpu')
     if preference in ('nvidia','amd','intel'):
         return (preference,'cpu')
     return ('cpu',)
@@ -134,7 +143,7 @@ def tiles(page,paths):
             yield (left,top,6),image
 
 
-def scan(page,paths,full=False):
+def scan(page,paths,full=False,on_provider=None):
     """Yield progress strings. Closing the iterator cancels and removes temp tiles."""
     start = time.monotonic()
     if not ocr_available():
@@ -149,6 +158,8 @@ def scan(page,paths,full=False):
     entry = cache/key
     saved = read_cache(entry)
     if saved is not None:
+        if on_provider:
+            on_provider('Cache · no inference')
         yield f'OCR cache hit · PP-OCRv4 · {len(saved)} text boxes'
         return saved
     del identity
@@ -168,7 +179,9 @@ def scan(page,paths,full=False):
         (folder/'tiles.json').write_text(json.dumps(locations))
         for device in backends():
             try:
-                result = yield from infer(folder,device,len(locations),start)
+                if on_provider:
+                    on_provider('Loading '+device.upper())
+                result = yield from infer(folder,device,len(locations),start,on_provider)
                 break
             except (OSError,RuntimeError,ValueError) as error:
                 if device=='cpu':
@@ -194,8 +207,8 @@ def clock(seconds):
     return f'{minutes:02d}:{seconds:02d}'
 
 
-def infer(folder,device,total,start):
-    family = 'Windows ML · PP-OCRv4' if device!='cpu' else 'ONNX Runtime · PP-OCRv4'
+def infer(folder,device,total,start,on_provider=None):
+    family = {'cpu':'ONNX Runtime','coreml':'Core ML','dml':'DirectML'}.get(device,'Windows ML')+' · PP-OCRv4'
     label = device.upper()
     for name in ('progress','active','result.json'):
         (folder/name).unlink(missing_ok=True)
@@ -215,8 +228,12 @@ def infer(folder,device,total,start):
             now = time.monotonic()
             try:
                 if active is None and (folder/'active').exists():
-                    label = (folder/'active').read_text() or label
-                    active = now
+                    name = (folder/'active').read_text()
+                    if name:
+                        label = name
+                        active = now
+                        if on_provider:
+                            on_provider(label)
                 current = int((folder/'progress').read_text())
                 if current!=done:
                     done = current
@@ -234,6 +251,8 @@ def infer(folder,device,total,start):
                                f'OCR process exited with {proc.returncode}')
         result = json.loads((folder/'result.json').read_text())
         label = (folder/'active').read_text()
+        if on_provider:
+            on_provider(label)
         yield f'{family} · {label} · {total}/{total} batches (100%) · elapsed {clock(time.monotonic()-start)}'
         return result
     finally:

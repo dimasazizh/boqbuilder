@@ -1,0 +1,239 @@
+"""Private JSON-lines worker for the desktop app. Keep all MuPDF access serial."""
+import base64
+import json
+from pathlib import Path
+import sys
+import time
+
+from annotations import collect
+from drawing_ocr import ocr_available, scan
+from legend import route_color, route_status
+from sizing import assign, pipe_routes, PIPE_LAYERS, CODES, PIPE
+from takeoff import pdf, layers, grid_scale, symbol_template, symbols, centers, export
+
+
+def send(**message):
+    print('BOQ:' + json.dumps(message, allow_nan=False, separators=(',', ':')), flush=True)
+
+
+def recognize(page, paths, full):
+    job = scan(page, paths, full, on_provider=lambda name: send(provider=name))
+    try:
+        while True:
+            progress = next(job)
+            send(progress=progress)
+            if sys.stdin.readline().strip() != 'continue':
+                raise RuntimeError('OCR cancelled')
+            if progress.startswith(('ONNX','Windows ML','Core ML','OCR ·')):
+                time.sleep(.12)
+    except StopIteration as result:
+        return result.value
+    finally:
+        job.close()
+
+
+def mark(subject, line, points, method=''):
+    coords = list(map(float, points))
+    match = PIPE.fullmatch(subject)
+    return dict(subject=subject, line=line, coords=coords, method=method,
+                color=route_color(method, coords) if line else '#ff451e',
+                status=route_status(method, coords), code=match[1] if match else CODES.get(subject))
+
+
+def png(page, zoom, clip=None, annotations=False):
+    bounds = page.rect if clip is None else pdf.Rect(clip) & page.rect
+    if bounds.is_empty or not 0 < zoom or bounds.get_area()*zoom**2 > 24000000:
+        raise ValueError('Invalid render bounds')
+    pix = page.get_pixmap(matrix=pdf.Matrix(zoom, zoom), clip=bounds, annots=annotations)
+    return base64.b64encode(pix.tobytes('png')).decode('ascii')
+
+
+def snap_segments(paths):
+    """Flat page-space segments, including paths without named CAD layers."""
+    for path in paths:
+        for kind,*args in path['items']:
+            if kind == 'l':
+                points = args
+            elif kind == 're':
+                x,y,r,b = args[0]
+                points = [(x,y),(r,y),(r,b),(x,b),(x,y)]
+            elif kind == 'qu':
+                quad = args[0]
+                a,b,c,d = zip(quad[::2],quad[1::2]) if len(quad)==8 else quad
+                points = [a,b,d,c,a]
+            elif kind == 'c':
+                points = []
+                for i in range(13):
+                    t = i/12
+                    u = 1-t
+                    points.append(tuple(u**3*a+3*u*u*t*b+3*u*t*t*c+t**3*d
+                                        for a,b,c,d in zip(*args)))
+            else:
+                continue
+            for a,b in zip(points,points[1:]):
+                yield from a
+                yield from b
+
+
+class Engine:
+    doc = None
+    index = None
+
+    def request(self, q):
+        op = q['op']
+        if op == 'library':
+            import mep
+            return mep.library()
+        if op == 'boq':
+            import mep
+            return mep.boq(q['target'],q['pages'],q['compare'])
+        if op == 'open':
+            doc = pdf.open(q['path'])
+            try:
+                if not doc.is_pdf or doc.needs_pass or not len(doc):
+                    raise ValueError('Select an unlocked PDF with at least one page.')
+                bookmarks = [dict(level=l, title=t, page=n-1) for l,t,n in doc.get_toc()
+                             if 1 <= n <= len(doc)]
+            except Exception:
+                doc.close()
+                raise
+            if self.doc is not None:
+                self.doc.close()
+            self.doc, self.index = doc, None
+            return dict(count=len(doc), bookmarks=bookmarks, ocr=ocr_available())
+
+        index = q['page']
+        page = self.doc[index]
+        if op == 'thumb':
+            return png(page, min(156/page.rect.width,110/page.rect.height))
+        if op == 'find':
+            for offset in range(len(self.doc) if q.get("all",True) else 1):
+                n = (index+offset) % len(self.doc)
+                hits = self.doc[n].search_for(q['text'])
+                if hits:
+                    return dict(page=n, hits=[list(r) for r in hits])
+            return dict(page=-1, hits=[])
+
+        rotation = page.rotation
+        try:
+            angle = q['angle'] if op == 'render' else 0
+            if rotation != angle:
+                page.set_rotation(angle)
+            if op == 'render':
+                return png(page, q['zoom'], q['clip'], q.get('annotations',False))
+            if op == 'template':
+                self.reference = symbol_template(page,q['box'])
+                return True
+            if self.index != index:
+                paths = page.get_cdrawings()
+                lines = layers(page, paths)
+                grid = grid_scale(page, paths)
+                self.paths = [p for p in paths if p.get('layer')=='0-MSP-VAC-TEXT']
+                self.lines, self.grid = lines, grid
+                self.segments = list(snap_segments(paths))
+                self.index = index
+            if op == 'learn':
+                import mep
+                return mep.learn_selected(page,q['marks'],mep.training_lines(page,self.lines))
+            if op == 'ratio':
+                return self.grid[0] if self.grid else 0
+            if op == 'sheet':
+                ratio, evidence = self.grid or (0, 'No confirmed grid')
+                return dict(width=page.rect.width, height=page.rect.height, angle=rotation,
+                            ratio=ratio, evidence=evidence, layers=sorted(self.lines), segments=self.segments)
+            if op == 'export':
+                target = Path(q['target']).with_suffix('.pdf')
+                if target.exists() or target.with_suffix('.csv').exists():
+                    raise ValueError('Choose a new name for both PDF and CSV.')
+                methods = {(m['subject'],m['line'],tuple(m['coords'])):m['method'] for m in q['marks']}
+                scale = q['scale']
+                if scale and not all(0 < v < 100000 for v in scale):
+                    raise ValueError('Invalid scale')
+                labels = {(m['subject'],m['line'],tuple(m['coords'])):m['label']
+                          for m in q['marks'] if m.get('label')}
+                properties = {(m['subject'],m['line'],tuple(m['coords'])):m for m in q['marks']}
+                export(self.doc,index,list(methods),scale,target,methods,q['precision'],labels,properties)
+                return str(target)
+            if op == 'symbols':
+                return [mark(q['subject'],False,box) for box in symbols(page,None,q['threshold'],self.reference)]
+            if op == 'trace':
+                return self.trace(page,q)
+            raise ValueError('Unknown request')
+        finally:
+            if page.rotation != rotation:
+                page.set_rotation(rotation)
+
+    def trace(self, page, q):
+        send(provider='CAD only')
+        mode, layer, trade = q['mode'], q['layer'], q['subject']
+        if mode in ('lines','pair'):
+            lines = self.lines.get(layer,())
+            if not 1 <= len(lines) <= 5000:
+                raise ValueError('Choose a layer with 1–5000 straight segments.')
+            if mode == 'pair' or layer not in PIPE_LAYERS:
+                items = centers(lines) if mode == 'pair' else sorted(lines)
+                return dict(marks=[mark(trade,True,c) for c in items], labels=None)
+        if mode == 'auto':
+            import mep
+            model = mep.read_model()
+            if model:
+                send(provider='MEP · CAD + symbols')
+                items = []
+                def notify(message):
+                    send(progress=message)
+                    if sys.stdin.readline().strip()!='continue':
+                        raise RuntimeError('AUTO TRACE cancelled')
+                selected = None if q.get('allSystems') else trade
+                lines = mep.training_lines(page,self.lines)
+                for name,line,coords,method,source in mep.trace(page,lines,model,selected,notify):
+                    item = mark(name,line,coords,method)
+                    item.update(layer=source,status='unresolved')
+                    items.append(item)
+                return dict(marks=items,labels=None)
+            import learn
+            learn.MODEL = learn.active_model()
+            if trade not in ('Duct','Pipe'):
+                raise ValueError('Choose Duct or Pipe for AUTO TRACE.')
+            if not (learn.MODEL/f'{trade}.json').exists():
+                raise ValueError('Choose a training folder and run Train model before AUTO TRACE.')
+        boxes = recognize(page,self.paths,q['full']) if q['ocr'] else []
+        labels = list(collect(self.paths,boxes))
+        routes = []
+        if mode == 'auto':
+            source, rows = learn.detect(trade,page)
+            if trade == 'Pipe' and source == 'CAD':
+                routes = pipe_routes(rows,self.paths,labels)
+            else:
+                routes = assign(trade,source,rows,self.paths,labels)
+        elif mode in ('network','lines'):
+            rows = [[system,name,None,[c[:2],c[2:]]] for name,system in PIPE_LAYERS.items()
+                    if mode == 'network' or name == layer for c in sorted(self.lines.get(name,()))]
+            if not rows:
+                raise ValueError('No CHWS, CHWR or DR pipe layers on this sheet.')
+            routes = pipe_routes(rows,self.paths,labels)
+        return dict(marks=[mark(name,True,[v for p in points for v in p],method)
+                           for name,method,points in routes],
+                    labels=[dict(x=float(l.x),y=float(l.y),text=f'{l.code} {l.size}',
+                                 source=f'{l.source} {l.confidence:.0%}', conflict=bool(l.conflict),
+                                 uncertain=bool(l.confidence<.8),
+                                 leader=[float(v) for p in (l.leader or []) for v in p]) for l in labels])
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--train']:
+        from mep import run_training
+        run_training(*sys.argv[2:])
+    elif sys.argv[1:2] == ['--fit-gpu']:
+        from gpu_fit import fit
+        fit(sys.argv[2])
+    elif sys.argv[1:2] == ['--ocr-worker']:
+        from ocr_worker import main
+        main(*sys.argv[2:])
+    else:
+        pdf.TOOLS.mupdf_display_warnings(False)
+        engine = Engine()
+        for line in sys.stdin:
+            try:
+                send(result=engine.request(json.loads(line)))
+            except Exception as error:
+                send(error=str(error) or type(error).__name__)

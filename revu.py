@@ -93,16 +93,35 @@ def put(doc,xref,**values):
         doc.xref_set_key(xref,key,str(value))
 
 
-def calibrate(page,scale):
+def axes(scale):
+    return scale if isinstance(scale, (list, tuple)) else (scale, scale)
+
+
+def measured_area(coords,scale):
+    x,y = axes(scale)
+    points = list(zip(coords[::2],coords[1::2]))
+    return abs(sum(a*d-b*c for (a,b),(c,d) in zip(points,points[1:]+points[:1])))*x*y*(.0254/72)**2/2
+
+
+def measured_length(points, scale):
+    x, y = axes(scale)
+    return sum(math.hypot((c-a)*x, (d-b)*y) for (a,b),(c,d) in zip(points,points[1:]))*.0254/72
+
+
+def calibrate(page,scale,precision=2):
     doc = page.parent
     measure = doc.get_new_xref()
     doc.update_object(measure,'<<>>')
-    factor = scale*.0254/72
-    put(doc,measure,Type='/Measure',Subtype='/RL',R=f'(1 cm = {scale/100:g} m)',
+    x, y = axes(scale)
+    put(doc,measure,Type='/Measure',Subtype='/RL',R=f'(1 cm = {x/100:.10g} m)',
         TargetUnitConversion='.0003527778')
-    for key,unit in [('X','m'),('D','m'),('A','sq m'),('V','cu m'),('T',r'\260')]:
-        c = factor if key=='X' else 1
-        put(doc,measure,**{key:f'[<</Type/NumberFormat/U({unit})/C {c:.12f}/D 100/SS()>>]'})
+    units = {'X':'m','D':'m','A':'sq m','V':'cu m','T':r'\260'}
+    if x != y:
+        units['Y'] = 'm'
+        put(doc,measure,CYX=1)
+    for key,unit in units.items():
+        c = {'X':x*.0254/72, 'Y':y*.0254/72}.get(key,1)
+        put(doc,measure,**{key:f'[<</Type/NumberFormat/U({unit})/C {c:.12f}/D {10**precision}/SS()>>]'})
     ref = f'{measure} 0 R'
     viewport = doc.get_new_xref()
     doc.update_object(viewport,'<<>>')
@@ -112,10 +131,10 @@ def calibrate(page,scale):
     return ref
 
 
-def write_marks(page,marks,scale,templates,methods=None):
+def write_marks(page,marks,scale,templates,methods=None,precision=2,labels=None,properties=None):
     doc = page.parent
     schema(doc,marks)
-    ref = calibrate(page,scale) if scale else None
+    ref = calibrate(page,scale,precision) if scale else None
     groups = defaultdict(list)
     for subject,line,coords in marks:
         points = list(zip(coords[::2],coords[1::2]))
@@ -124,10 +143,15 @@ def write_marks(page,marks,scale,templates,methods=None):
             method = (methods or {}).get((subject,line,coords))
             rgb = bytes.fromhex(route_color(method,coords)[1:])
             mark.set_colors(stroke=tuple(channel/255 for channel in rgb))
-            value = sum(math.dist(a,b) for a,b in zip(points,points[1:]))*scale*.0254/72
-            caption = f'{value:.2f} m'
+            value = measured_length(points,scale)
+            caption = f'{value:.{precision}f} m'
             put(doc,mark.xref,IT='/PolyLineDimension',Measure=ref,MeasurementTypes=130,
                 RiseDrop=0,Segments='false',AlignOnSegment='true')
+        elif len(coords)>4:
+            mark = page.add_polygon_annot(points)
+            mark.set_colors(stroke=(0,.45,.75))
+            caption = f'{measured_area(coords,scale):.{precision}f} m²'
+            put(doc,mark.xref,IT='/PolygonDimension',Measure=ref)
         else:
             x,y = [(a+b)/2 for a,b in zip(*points)]
             mark = page.add_polygon_annot([(x,y-5.4),(x-4.677,y+2.7),(x+4.677,y+2.7)])
@@ -141,6 +165,16 @@ def write_marks(page,marks,scale,templates,methods=None):
         if derived:
             label,values = derived
             columns = '['+''.join(pdf.get_pdf_str(v) for v in values)+']'
+        label = (labels or {}).get((subject,line,coords),label)
+        info = (properties or {}).get((subject,line,coords),{})
+        if info.get('color'):
+            rgb = tuple(v/255 for v in bytes.fromhex(info['color'][1:]))
+            if not line and len(coords)==4:
+                mark.set_colors(stroke=rgb,fill=rgb)
+            else:
+                mark.set_colors(stroke=rgb)
+        if info.get('status'):
+            put(doc,mark.xref,BOQStatus=pdf.get_pdf_str(info['status']))
         mark.set_info(title='BOQBuilder',subject=subject,content=label+'\r'+caption)
         mark.update()
         put(doc,mark.xref,Label=pdf.get_pdf_str(label),BSIColumnData=columns,NM=f'({uuid.uuid4().hex})')

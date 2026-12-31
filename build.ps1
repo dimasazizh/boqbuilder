@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Python = 'python',
+    [string]$Python,
     [switch]$IncludeProjectData,
     [switch]$NoOCR,
     [ValidateSet('auto','nvidia','winml','amd','intel','cpu')]
@@ -9,21 +9,55 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Check every ancestor before moving or cleaning build output. Never follow junctions.
+function Get-BuildPath([string]$Relative) {
+    $path = $PSScriptRoot
+    foreach ($part in $Relative.Split('\')) {
+        if (!$part -or $part -in '.','..' -or $part -match '[:/]') { throw "Unsafe build path: $Relative" }
+        $path = Join-Path $path $part
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.FullName -ne $path -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Unexpected build path or link: $path"
+            }
+        }
+    }
+    return $path
+}
+
+function Remove-BuildOutput([string]$Relative) {
+    $path = Get-BuildPath $Relative
+    if (!(Test-Path -LiteralPath $path)) { return }
+    $links = Get-ChildItem -LiteralPath $path -Force -Recurse -Attributes ReparsePoint
+    if ($links) { throw "Refusing to clean linked output under $path" }
+    Remove-Item -LiteralPath $path -Recurse -Force
+}
+
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $setup = @('-I','-B','launch_setup.py')
-    if ($NoOCR) { $setup += '--no-ocr' }
-    & $Python @setup
-    if ($LASTEXITCODE -ne 0) { throw 'Environment setup failed.' }
+    $previousPython = $env:BOQ_PYTHON
+    try {
+        if ($Python) { $env:BOQ_PYTHON = $Python }
+        $setup = Join-Path $PSScriptRoot 'setup_env.cmd'
+        if ($NoOCR) { & $setup --no-ocr } else { & $setup }
+        if ($LASTEXITCODE -ne 0) { throw 'Environment setup failed.' }
+    } finally {
+        $env:BOQ_PYTHON = $previousPython
+    }
+    $dotnet = & (Join-Path $PSScriptRoot 'setup_dotnet.ps1')
     $venv = Join-Path $PSScriptRoot '.boq-env'
     $builder = Join-Path $venv 'Scripts\python.exe'
     & $builder -m pip install 'pyinstaller>=6.5,<7'
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller installation failed.' }
 
     $templates = Join-Path $PSScriptRoot 'templates'
+    $run = "build\windows-$([guid]::NewGuid())"
+    $stage = Get-BuildPath $run
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
     $options = @(
-        '--name', 'BOQBuilder', '--onedir', '--windowed',
-        '--specpath', 'build', '--workpath', 'build\work', '--distpath', 'dist',
+        '--name', 'boq-engine', '--onedir', '--console',
+        '--specpath', $stage, '--workpath', "$stage\work", '--distpath', "$stage\publish",
         '--add-data', "${templates}\*.columns;templates",
         '--exclude-module','paddle','--exclude-module','paddleocr',
         '--exclude-module','pandas','--exclude-module','torch'
@@ -37,8 +71,17 @@ try {
             if ($weights.Count -ne 1) { throw "Expected one $kind ONNX model." }
             $options += @('--add-data', "$($weights[0].FullName);ocr-models")
         }
-        $options += @('--collect-binaries','onnxruntime','--collect-all','winrt',
-                      '--collect-all','winui3','--collect-all','wasdk')
+        # Probing the native module during analysis initializes the provider bridge
+        # outside the OCR worker. Stage the pinned wheel's inference subset directly.
+        $ort = Join-Path $venv 'Lib\site-packages\onnxruntime'
+        $options += @('--exclude-module','onnxruntime','--collect-all','winrt','--collect-all','winui3')
+        foreach ($file in '__init__.py','LICENSE','ThirdPartyNotices.txt','Privacy.md') {
+            $options += @('--add-data', "$ort\$file;onnxruntime")
+        }
+        $options += @('--add-data', "$ort\capi\*.py;onnxruntime/capi")
+        foreach ($file in 'onnxruntime.dll','DirectML.dll','onnxruntime_pybind11_state.pyd') {
+            $options += @('--add-binary', "$ort\capi\$file;onnxruntime/capi")
+        }
     }
     if ($IncludeProjectData) {
         Write-Warning 'This build will contain private reference images and annotations. Keep it local.'
@@ -60,9 +103,11 @@ try {
         }
     }
 
-    & $builder -m PyInstaller @options takeoff.py
+    & $builder -m PyInstaller @options engine.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
-    $dist = Join-Path $PSScriptRoot 'dist\BOQBuilder'
+    $dist = Get-BuildPath "$run\publish\boq-engine"
+    & $dotnet publish Desktop/BOQBuilder.csproj -c Release -r win-x64 --self-contained true --artifacts-path "$stage\dotnet" -o $dist
+    if ($LASTEXITCODE -ne 0) { throw 'Avalonia publish failed.' }
     Set-Content -LiteralPath (Join-Path $dist 'device.txt') -Value $OcrDevice -Encoding ascii
     $files = @(Get-ChildItem -LiteralPath $dist -Recurse -File -Force)
     $bytes = ($files | Measure-Object -Property Length -Sum).Sum
@@ -71,7 +116,39 @@ try {
     if ($bytes -ge 600000000) { Write-Warning 'Distribution is above the 600 MB target.' }
     $blocked = $files | Where-Object { $_.Name -match '(?i)\.pdf$|^(libpaddle|paddle|cudart|cudnn|cublas|cufft|nvrtc|nvinfer|onnxruntime_providers_cuda).*\.(dll|pyd)$' }
     if ($blocked) { throw "Disallowed files in distribution: $($blocked.FullName -join ', ')" }
-    Write-Host "Built $dist\BOQBuilder.exe"
+    foreach ($exe in 'boq-engine.exe','BOQBuilder.exe') {
+        if (!(Test-Path -LiteralPath "$dist\$exe" -PathType Leaf)) { throw "Missing $exe" }
+    }
+    # Swap the complete folder so a public build cannot inherit private model files.
+    $final = Get-BuildPath 'dist\BOQBuilder'
+    [IO.Directory]::CreateDirectory((Split-Path $final -Parent)) | Out-Null
+    $previous = Get-BuildPath "$run\previous"
+    if (Test-Path -LiteralPath $final) {
+        if (!(Test-Path -LiteralPath "$final\BOQBuilder.exe") -and (Get-ChildItem -LiteralPath $final -Force)) {
+            throw "Unrecognized output folder: $final"
+        }
+        [IO.Directory]::Move($final,$previous)
+    }
+    try {
+        [IO.Directory]::Move($dist,$final)
+    } catch {
+        if (Test-Path -LiteralPath $previous) { [IO.Directory]::Move($previous,$final) }
+        throw
+    }
+    # Also retire intermediates left by the previous Windows build layout.
+    foreach ($relative in $run,'build\work\BOQBuilder','Desktop\bin','Desktop\obj') {
+        try { Remove-BuildOutput $relative }
+        catch { Write-Warning "Could not clean $relative. $_" }
+    }
+    $spec = Get-BuildPath 'build\BOQBuilder.spec'
+    if (Test-Path -LiteralPath $spec -PathType Leaf) { Remove-Item -LiteralPath $spec -Force }
+    foreach ($relative in 'build\work','build') {
+        $folder = Get-BuildPath $relative
+        if ([IO.Directory]::Exists($folder) -and !(Get-ChildItem -LiteralPath $folder -Force)) {
+            [IO.Directory]::Delete($folder)
+        }
+    }
+    Write-Host "Built $final\BOQBuilder.exe"
     Write-Host 'Keep the entire dist\BOQBuilder folder together.'
 }
 finally {

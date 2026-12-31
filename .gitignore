@@ -6,3 +6,5 @@ dist/
 samples/
 __pycache__/
 outputs/
+Desktop/bin/
+Desktop/obj/

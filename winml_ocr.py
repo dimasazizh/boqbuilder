@@ -1,11 +1,19 @@
-"""Windows ML worker for the ONNX PP-OCR models distributed with RapidOCR."""
+"""Windows ML, Core ML and CPU sessions for the same PP-OCR models."""
 from contextlib import contextmanager
-import sys
 import importlib
+import os
+import sys
 from pathlib import Path
+from drawing_ocr import model_folder
 
 import cv2
 import numpy as np
+if sys.platform == 'win32':
+    # Resolve native dependencies beside the pinned wheel, including in the
+    # frozen worker. Retain the directory handle for deferred provider loads.
+    root = Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(sys.prefix)/'Lib/site-packages'
+    _dll_directory = os.add_dll_directory(str(root/'onnxruntime/capi'))
+
 import onnxruntime as ort
 
 
@@ -17,7 +25,7 @@ def projection():
         try:
             prefix = namespace+'.microsoft.windows.'
             bootstrap = importlib.import_module(prefix+'applicationmodel.dynamicdependency.bootstrap')
-            return bootstrap,importlib.import_module(prefix+'ai.machinelearning')
+            return bootstrap,prefix
         except ModuleNotFoundError:
             continue
     raise RuntimeError('Windows ML Python bindings not found')
@@ -34,15 +42,16 @@ def gpu_devices(name):
 
 @contextmanager
 def model(vendor):
-    if vendor=='cpu':
-        reader = Reader(None)
+    if vendor in ('cpu','coreml','dml'):
+        reader = Reader(None if vendor=='cpu' else vendor)
         try:
             yield reader
         finally:
             reader.close()
         return
-    bootstrap,winml = projection()
+    bootstrap,prefix = projection()
     with bootstrap.initialize():
+        winml = importlib.import_module(prefix+'ai.machinelearning')
         catalog = winml.ExecutionProviderCatalog.get_default()
         names = [PROVIDERS[vendor]]
         # Older catalogs may only advertise the previous AMD provider.
@@ -55,7 +64,9 @@ def model(vendor):
             if provider is None:
                 continue
             try:
-                provider.ensure_ready_async().get()
+                ready = provider.ensure_ready_async().get()
+                if ready.status != winml.ExecutionProviderReadyResultState.SUCCESS:
+                    raise RuntimeError(ready.diagnostic_text or str(ready.status))
                 path = provider.library_path
                 if not path:
                     raise RuntimeError('no provider library available')
@@ -76,6 +87,26 @@ def model(vendor):
 
 
 def session(path,device):
+    if device == 'dml':
+        provider = 'DmlExecutionProvider'
+        if provider not in ort.get_available_providers():
+            raise RuntimeError('DirectML is unavailable in this ONNX Runtime')
+        options = ort.SessionOptions()
+        options.enable_mem_pattern = False
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        result = ort.InferenceSession(str(path),sess_options=options,providers=[provider,'CPUExecutionProvider'])
+        result.disable_fallback()
+        if provider not in result.get_providers():
+            raise RuntimeError('DirectML initialization failed')
+        return result
+    if device == 'coreml':
+        provider = 'CoreMLExecutionProvider'
+        if provider not in ort.get_available_providers():
+            raise RuntimeError('Core ML is unavailable in this ONNX Runtime')
+        result = ort.InferenceSession(str(path),providers=[provider,'CPUExecutionProvider'])
+        if provider not in result.get_providers():
+            raise RuntimeError('Core ML initialization failed')
+        return result
     if device is None:
         return ort.InferenceSession(str(path),providers=['CPUExecutionProvider'])
     options = ort.SessionOptions()
@@ -91,12 +122,6 @@ def run(net,tensor):
     return net.run(None,{net.get_inputs()[0].name:np.ascontiguousarray(tensor,dtype=np.float32)})[0]
 
 
-def model_folder():
-    if getattr(sys,'frozen',False):
-        return Path(sys._MEIPASS)/'ocr-models'
-    return Path(sys.prefix)/'Lib/site-packages/rapidocr_onnxruntime/models'
-
-
 class Reader:
     def __init__(self,device):
         folder = model_folder()
@@ -104,7 +129,14 @@ class Reader:
         self.rec = session(next(folder.glob('*rec*.onnx')),device)
         keys = self.rec.get_modelmeta().custom_metadata_map['character'].splitlines()
         self.alphabet = ['']+keys
-        self.provider = device.ep_name if device is not None else 'CPU'
+        if device is None:
+            self.provider = 'CPU'
+        elif device == 'coreml':
+            self.provider = 'Core ML + CPU'
+        elif device == 'dml':
+            self.provider = 'DirectML GPU + CPU'
+        else:
+            self.provider = 'Windows ML GPU · '+device.ep_name
 
     def close(self):
         self.det = self.rec = None

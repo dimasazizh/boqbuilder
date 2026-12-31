@@ -5,6 +5,49 @@ from sizing import fields, assign, propagate, join_pipes, split_tees, pipe_route
 
 
 class TakeoffTests(unittest.TestCase):
+    def test_training_folder_and_activation(self):
+        import learn
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(learn,'INPUT',Path(tmp)), patch.dict(
+                'os.environ',{'BOQ_MODEL_HOME':tmp}):
+            folder = Path(tmp)
+            source = folder/'Project Duct #214.pdf'
+            source.touch()
+            self.assertEqual(learn.drawing('Duct',214),source)
+            with self.assertRaises(ValueError):
+                learn.drawing('Pipe',219)
+            run = 'a'*32
+            model = folder/run/'model'
+            model.mkdir(parents=True)
+            self.assertNotEqual(learn.active_model(),model)
+            (folder/'active.txt').write_text(run)
+            self.assertEqual(learn.active_model(),model)
+
+    def test_polygon_and_count_export(self):
+        with tempfile.TemporaryDirectory() as folder, pdf.open() as doc:
+            doc.new_page()
+            target = Path(folder)/'area.pdf'
+            area = ('Floor',False,(10,10,82,10,82,82,10,82))
+            props = {area:dict(status='Approved',color='#862E35')}
+            export(doc,0,[area,('Floor',False,(12,12,20,20))],(100,50),target,labels={area:'Hall'},properties=props)
+            with target.with_suffix('.csv').open(encoding='utf-8-sig') as stream:
+                rows = list(csv.reader(stream,delimiter=';'))
+            self.assertEqual(rows[1][1:3],['3.2258','m²'])
+            self.assertEqual(rows[1][9],'Hall')
+            self.assertEqual(rows[1][-2:],['Approved','#862E35'])
+            with pdf.open(target) as saved:
+                page = saved[0]
+                mark = page.first_annot
+                self.assertEqual(saved.xref_get_key(mark.xref,'BOQStatus')[1],'Approved')
+                self.assertEqual([round(v*255) for v in mark.colors['stroke']],[134,46,53])
+            self.assertEqual(rows[2][1:3],['1','Count'])
+
+    def test_snap_geometry_without_cad_layers(self):
+        from engine import snap_segments
+        paths = [dict(items=[('l',(1,2),(3,4)),('re',(10,20,30,40),1)])]
+        self.assertEqual(list(snap_segments(paths)),[
+            1,2,3,4, 10,20,30,20, 30,20,30,40, 30,40,10,40, 10,40,10,20])
+
     def test_standalone_revu_templates(self):
         from revu import schema
         for subject,expected in [('SAD : 350x250','[Measurement] * 1.15'),
@@ -25,9 +68,63 @@ class TakeoffTests(unittest.TestCase):
         from types import SimpleNamespace
         with patch('drawing_ocr.sys.platform','win32'), patch('drawing_ocr.sys.getwindowsversion',
                 create=True,return_value=SimpleNamespace(build=26100)):
-            self.assertEqual(backends('auto'),('nvidia','amd','intel','cpu'))
+            self.assertEqual(backends('auto'),('nvidia','amd','intel','dml','cpu'))
             self.assertEqual(backends('intel'),('intel','cpu'))
             self.assertEqual(backends('cpu'),('cpu',))
+        with patch('drawing_ocr.sys.platform','win32'), patch('drawing_ocr.sys.getwindowsversion',
+                create=True,return_value=SimpleNamespace(build=19045)):
+            self.assertEqual(backends('auto'),('dml','cpu'))
+            self.assertEqual(backends('cpu'),('cpu',))
+        with patch('drawing_ocr.sys.platform','darwin'):
+            self.assertEqual(backends('auto'),('coreml','cpu'))
+            self.assertEqual(backends('coreml'),('coreml','cpu'))
+            self.assertEqual(backends('cpu'),('cpu',))
+
+    def test_rectangular_calibration_exports(self):
+        from revu import measured_length
+        points = [(10,10),(82,82),(154,82)]
+        scale = (30,40)
+        # One inch on both axes forms a 3:4:5 triangle, followed by an X segment.
+        self.assertAlmostEqual(measured_length(points,scale),80*.0254)
+        with tempfile.TemporaryDirectory() as folder, pdf.open() as doc:
+            doc.new_page()
+            target = Path(folder)/'manual.pdf'
+            export(doc,0,[('Route',True,(10,10,82,82,154,82))],scale,target,precision=3)
+            with target.with_suffix('.csv').open(encoding='utf-8-sig') as stream:
+                rows = list(csv.reader(stream,delimiter=';'))
+                self.assertAlmostEqual(float(rows[1][1]),80*.0254)
+            with pdf.open(target) as saved:
+                page = saved[0]
+                annot = page.first_annot
+                self.assertIn('2.032 m',annot.info['content'])
+                ref = int(saved.xref_get_key(annot.xref,'Measure')[1].split()[0])
+                self.assertEqual(saved.xref_get_key(ref,'Y')[0],'array')
+                self.assertIn('/D 1000',saved.xref_object(ref))
+
+    def test_engine_rotated_sheet(self):
+        from engine import Engine
+        import base64
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'drawing.pdf'
+            with pdf.open() as doc:
+                doc.new_page()
+                page = doc.new_page(width=300,height=200)
+                page.insert_text((40,50),'Riser')
+                page.set_rotation(90)
+                doc.set_toc([[1,'Services',2]])
+                doc.save(path)
+            engine = Engine()
+            info = engine.request(dict(op='open',path=str(path)))
+            with engine.doc:
+                self.assertEqual(info['bookmarks'][0]['page'],1)
+                found = engine.request(dict(op='find',page=0,text='Riser'))
+                self.assertEqual(found['page'],1)
+                sheet = engine.request(dict(op='sheet',page=1))
+                self.assertEqual((sheet['width'],sheet['height'],sheet['angle']),(300,200,90))
+                data = engine.request(dict(op='render',page=1,angle=0,zoom=2,clip=[10,10,60,40]))
+                pix = pdf.Pixmap(base64.b64decode(data))
+                self.assertEqual((pix.width,pix.height),(100,60))
+                self.assertEqual(engine.doc[1].rotation,90)
 
     @unittest.skipUnless(Path('test/test outputsxs.pdf').is_file(),'Local L41 export unavailable')
     def test_l41_split_four_and_shared_leader(self):
