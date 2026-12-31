@@ -1,0 +1,75 @@
+[ <<
+    /Subtype /Choice
+    /Name (Pipe Diameter \(MVAC\))
+    /DisplayOrder -1
+    /Deleted true
+    /Format /Normal
+    /Precision 2
+    /Items [ [ (CD 100 mm) (CD) (100) ] [ (CD 80 mm) (CD) (80) ] [ (CD 65 mm)
+    (CD) (65) ] [ (CD 40 mm) (CD) (40) ] [ (CD 25 mm) (CD) (25) ]
+  [ (CD 20 mm) (CD) (20) ] [ (CHWS 300 mm) (CHWS) (300) ] [ (CHWS 125 mm)
+    (CHWS) (125) ] [ (CHWS 100 mm) (CHWS) (100) ] [ (CHWS 50 mm)
+    (CHWS) (50) ] [ (CHWS 40 mm) (CHWS) (40) ] [ (CHWS 32 mm)
+    (CHWS) (32) ] [ (CHWS 25 mm) (CHWS) (25) ] [ (CHWR 300 mm)
+    (CHWR) (300) ] [ (CHWR 125 mm) (CHWR) (125) ] [ (CHWR 100 mm)
+    (CHWR) (100) ] [ (CHWR 50 mm) (CHWR) (50) ] [ (CHWR 40 mm)
+    (CHWR) (40) ] [ (CHWR 32 mm) (CHWR) (32) ] [ (CHWR 25 mm)
+    (CHWR) (25) ] ]
+    /DefaultValues [ ]
+    /AllowCustom false
+  >> <<
+    /Subtype /Number
+    /Name (Valve Diameter \(mm\))
+    /DisplayOrder -1
+    /Deleted true
+    /Format /Normal
+    /Precision 2
+  >> <<
+    /Subtype /Choice
+    /Name (Valve Type)
+    /DisplayOrder -1
+    /Deleted true
+    /Format /Normal
+    /Precision 2
+    /Items [ [ (Gate Valve) (Valve) ] [ (Butterfly Valve) (Valve) ] ]
+    /DefaultValues [ ]
+    /AllowCustom false
+  >> <<
+    /Subtype /Text
+    /Name (Type or Size)
+    /DisplayOrder -1
+    /Deleted true
+    /Multiline false
+  >> <<
+    /Subtype /Text
+    /Name (Remarks)
+    /DisplayOrder 3
+    /Multiline false
+  >> <<
+    /Subtype /Number
+    /Name (D1)
+    /DisplayOrder 0
+    /Format /Normal
+    /Precision 0
+  >> <<
+    /Subtype /Number
+    /Name (D2)
+    /DisplayOrder 1
+    /Format /Normal
+    /Precision 0
+  >> <<
+    /Subtype /Formula
+    /Name (Duct Area)
+    /DisplayOrder 2
+    /Format /Normal
+    /Precision 2
+    /Expression (2 * \([D1] + [D2]\) * [Measurement] * 1.15 / 1000)
+  >> <<
+    /Subtype /Formula
+    /Name (Total Section Length)
+    /DisplayOrder -1
+    /Deleted true
+    /Format /Normal
+    /Precision 2
+    /Expression ([Length] + [RiseDrop])
+  >> ]

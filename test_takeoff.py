@@ -5,6 +5,30 @@ from sizing import fields, assign, propagate, join_pipes, split_tees, pipe_route
 
 
 class TakeoffTests(unittest.TestCase):
+    def test_standalone_revu_templates(self):
+        from revu import schema
+        for subject,expected in [('SAD : 350x250','[Measurement] * 1.15'),
+                                 ('CHWS/R 40','(Chilled Water)')]:
+            with self.subTest(subject=subject), pdf.open() as doc:
+                doc.new_page()
+                marks = [(subject,True,(0,0,30,0))]
+                schema(doc,marks)
+                kind,ref = doc.xref_get_key(doc.pdf_catalog(),'BSIAnnotColumns')
+                self.assertEqual(kind,'xref')
+                self.assertIn(expected,doc.xref_object(int(ref.split()[0])))
+                schema(doc,marks)
+                self.assertEqual(doc.xref_get_key(doc.pdf_catalog(),'BSIAnnotColumns'),(kind,ref))
+
+    def test_ocr_device_order(self):
+        from drawing_ocr import backends
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        with patch('drawing_ocr.sys.platform','win32'), patch('drawing_ocr.sys.getwindowsversion',
+                create=True,return_value=SimpleNamespace(build=26100)):
+            self.assertEqual(backends('auto'),('nvidia','amd','intel','cpu'))
+            self.assertEqual(backends('intel'),('intel','cpu'))
+            self.assertEqual(backends('cpu'),('cpu',))
+
     @unittest.skipUnless(Path('test/test outputsxs.pdf').is_file(),'Local L41 export unavailable')
     def test_l41_split_four_and_shared_leader(self):
         from annotations import collect

@@ -20,31 +20,11 @@ def schema(doc,marks):
     key = 'BSIAnnotColumns'
     kind,ref = doc.xref_get_key(doc.pdf_catalog(),key)
     if kind=='null':
-        folder = Path(__file__).parent/'samples/DWF'
-        sample = next(folder.glob(f'*{trade}*#219.pdf'),None)
-        if not sample and trade=='Pipe':
-            # Unmarked CAD sheets and standalone builds have no Revu template.
-            columns = doc.get_new_xref()
-            doc.update_object(columns,'''[
-                <</Subtype/Text/Name(Remarks)/DisplayOrder 2/Multiline false>>
-                <</Subtype/Text/Name(Dia.)/DisplayOrder -1/Deleted true/Multiline false>>
-                <</Subtype/Text/Name(Specification)/DisplayOrder 3/Multiline false>>
-                <</Subtype/Text/Name(System)/DisplayOrder 0/Multiline false>>
-                <</Subtype/Number/Name(Diameter)/DisplayOrder 1/Format/Normal/Precision 0/Totals false>>
-            ]''')
-            put(doc,doc.pdf_catalog(),BSIAnnotColumns=f'{columns} 0 R')
-            return
-        if not sample:
-            raise ValueError(f'Missing {trade} Revu column template.')
-        with pdf.open(sample) as src:
-            def copy_object(match):
-                obj = src.xref_object(int(match[1]))
-                obj = re.sub(r'(\d+) 0 R',copy_object,obj)
-                new = doc.get_new_xref()
-                doc.update_object(new,obj)
-                return f'{new} 0 R'
-            ref = re.sub(r'(\d+) 0 R',copy_object,src.xref_get_key(src.pdf_catalog(),key)[1])
-            put(doc,doc.pdf_catalog(),BSIAnnotColumns=ref)
+        definition = (Path(__file__).parent/'templates'/f'{trade}.columns').read_text(encoding='utf8')
+        columns = doc.get_new_xref()
+        doc.update_object(columns,definition)
+        ref = f'{columns} 0 R'
+        put(doc,doc.pdf_catalog(),BSIAnnotColumns=ref)
     obj = doc.xref_object(int(ref.split()[0])) if ref.endswith(' R') else ref
     names = re.findall(r'/Name\s*\(([^)]*)',obj)
     if (trade=='Duct' and names[5:8]!=['D1','D2','Duct Area'] or

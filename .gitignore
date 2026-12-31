@@ -1,4 +1,5 @@
 .deps/
+.boq-env/
 .build-venv/
 build/
 dist/

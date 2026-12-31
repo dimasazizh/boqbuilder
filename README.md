@@ -1,32 +1,26 @@
 # BOQBuilder MEP takeoff
 
-## Launch directly on Windows
+## Windows setup
 
-Install 64-bit Python 3.12 with Tk and pip, then double-click `Launch.cmd`. No build is required.
-The first launch needs internet access. It installs the viewer packages in `.deps`, creates
-the isolated PaddleOCR environment in `build\ocr` and downloads missing PP-OCRv6 Medium
-weights there. Subsequent launches check dependencies and reuse local weights.
-Both setup and recognition read `ocr_worker.py` directly from the project folder.
-Restart the viewer after editing source files to clear any cached results.
+Use 64-bit Python 3.12 with Tk. Double-click `Launch.cmd` to install missing dependencies in the shared `.boq-env` and start the viewer. Internet access is needed for first setup. Source runs and builds use the same ONNX weights and Python libraries. The packaged OCR process reuses BOQBuilder.exe. Old .deps, .build-venv and build/ocr directories are ignored. They are not automatically deleted.
 
-## Windows build
+- `Launch.cmd cpu` selects CPU inference without downloading a GPU provider. The default is auto.
+- `.\build.ps1` packages the viewer, PP-OCRv4 ONNX detector and recognizer, and both Revu templates.
+- `.\build.ps1 -IncludeProjectData` also includes private reference images, annotations and trained tower model files. Keep this build local. The original drawings are never distributed.
+- `-OcrDevice cpu` sets the packaged default. Other choices are auto, winml, nvidia, amd and intel. Use `-NoOCR` for CAD only. Use `-Python 'C:\path\to\python.exe'` to choose the base interpreter on first setup.
+- Keep all files under dist\BOQBuilder together. The build reports unpacked bytes, warns at 600 MB and fails at 1,000,000,000 bytes or more. It also rejects PDF files and bundled Paddle or CUDA binaries. Failed builds must not be distributed. Build tools, source environments, system GPU providers and local OCR caches are outside the package limit.
 
-Use 64-bit Python 3.12 with Tk. In PowerShell from the project folder run
-` .\build.ps1 -IncludeProjectData ` for the local tower model and Revu column templates.
-This copies private #214 training data and #219 PDFs into the build. Keep it local.
-Run ` .\build.ps1 ` without that switch for the general tracing tools only.
-That build omits the tower model. It includes a basic pipe column layout for sheets without custom columns. Sized ducts still require compatible definitions.
-Use `-Python 'C:\path\to\python.exe'` to choose Python when creating the build environment.
-The script installs dependencies into .build-venv and packages the app with PyInstaller.
-Keep BOQBuilder.exe and its supporting files together under dist\BOQBuilder.
+## OCR devices
 
-Both builds include CPU PaddleOCR by default. The first build needs internet access for the packages and PP-OCRv6 Medium detection and recognition weights. The script stages a separate environment under build\ocr and copies it beside the executable. Keep the original base Python installation in place. Rebuild on the target PC if moving the program. Use `-NoOCR` for a CAD-only build. The source launcher uses the staged build\ocr environment if present.
+Automatic mode tries Windows ML NVIDIA TensorRT RTX, AMD GPU, Intel OpenVINO GPU, then ONNX Runtime CPU. A specific GPU selection retains CPU fallback. BOQ_OCR_DEVICE overrides the packaged preference. CPU and GPU use identical PP-OCRv4 ONNX weights from rapidocr-onnxruntime 1.4.4. Only the detection and recognition weights are packaged. The Windows ML wheel provides CPU inference too.
 
-Run tests with `python -m unittest`. Processing stays local.
+GPU discovery requires Windows 11 24H2 or later, compatible drivers and Windows App Runtime 2.x. Windows may download vendor components separately during the first GPU session. A GPU worker with no progress for four minutes is stopped. Progress reports the selected provider or cache hit. Errors and cached OCR results are stored under %LOCALAPPDATA%\BOQBuilder\ocr. Treat the cache as private project data. Close the app and clear the cache to force fresh inference.
+
+After source setup, use `.\.boq-env\Scripts\python.exe -m unittest` for tests. Use this same interpreter for the scripts below.
 
 ## OCR and pipe networks
 
-1. Open the original sheet. **Detect text** reads CAD strokes and, with PaddleOCR enabled, runs local OCR on overlapping 432 dpi tiles of the VAC text layer. With no such layer it renders the underlying page without PDF annotations. The viewer caches boxes for this document session. **Cancel OCR** stops the worker. Temporary tiles are removed when the scan finishes or is cancelled.
+1. Open the original sheet. **Detect text** decodes CAD strokes first. The ONNX reader groups remaining candidate lettering into 432 dpi batches. **Full OCR** scans the entire VAC text layer in overlapping tiles for a second check. Sheets without the layer use full-page tiles without PDF annotations. Progress counts completed batches and estimates remaining inference time after the first batch. **Cancel OCR** stops the worker. Temporary tiles are removed when the scan finishes or is cancelled.
 2. Enable **Show labels** and **Show leaders**. Zoom in to see the recognition source and OCR score. Only engineering callouts are displayed. An OCR score measures text recognition, not whether the leader has been matched to the right pipe. OCR-only labels below 80% are excluded from assignments.
 3. Choose **Trace pipe network** for CHWS, CHWR and DR together. The tracer automatically detects text if needed. Use **Trace lines** instead for one layer. **Tower model** also uses detected labels, but repeated layouts can retain sizes from the reference floor. Undo a previous trace before trying another mode. Network tracing requires the tower's vector pipe layers, even if OCR can read a scan.
 4. A shared CHWS/R leader can size both supply and return. Branches stay separate. The tracer carries unambiguous sizes through bends and can fill a straight intervening segment when both neighboring mains agree. Crossings without an endpoint are not junctions.
@@ -57,7 +51,7 @@ The size reader targets the single-stroke lettering on this project's 0-MSP-VAC-
 - Magenta flags conflicts. A transferred reference may still have its original size. Conflicting network evidence leaves the size blank.
 - Orange shows unresolved routes with no inferred size. Check these before pricing.
 
-For rectangular ducts the subject supplies D1 and D2 in mm. The Revu formula calculates area in square metres as 2 × (D1 + D2) × measured metres × 1.15 / 1000. Pipe subjects supply System and Diameter. CD on the drawing becomes DR in the takeoff. Sized Polylengths leave unrelated comments and specifications blank. Each trade uses its own column layout. A drawing without definitions uses the corresponding #219 column schema. No held-out size values are used to assign predictions.
+For rectangular ducts the subject supplies D1 and D2 in mm. The Revu formula calculates area in square metres as 2 × (D1 + D2) × measured metres × 1.15 / 1000. Pipe subjects supply System and Diameter. CD on the drawing becomes DR in the takeoff. Sized Polylengths leave unrelated comments and specifications blank. Each trade uses its own column layout. A drawing without definitions uses the matching extracted #219 schema in templates/. No held-out size values are used to assign predictions.
 
 Run `python validate_sizes.py` after training. It regenerates outputs/size-validation with L41 and L56 PDF examples, per-floor and per-subject totals, individual route evidence, and manual subject/column discrepancies. The original subject is the scoring reference. Manual and predicted area comparisons both use plan lengths, without vertical work. The manual sheet's displayed Revu metres are included separately.
 

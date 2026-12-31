@@ -6,13 +6,16 @@ from collections import defaultdict
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-sys.path.insert(0, str(Path(__file__).parent / ".deps"))
+if __name__=='__main__' and sys.argv[1:2]==['--ocr-worker']:
+    from ocr_worker import main
+    main(*sys.argv[2:])
+    raise SystemExit(0)
 import cv2
 import numpy as np
 import pymupdf as pdf
 from revu import grid_scale, write_marks
 from annotations import collect
-from drawing_ocr import runtime, scan
+from drawing_ocr import ocr_available, scan
 
 
 def symbols(page, box, threshold):
@@ -180,10 +183,12 @@ class Desk(tk.Tk):
         button("Tower model",self.auto)
         bar = ttk.Frame(self,padding=6)
         bar.pack(fill="x")
-        self.use_ocr = tk.BooleanVar(value=runtime()[0].exists())
+        self.use_ocr = tk.BooleanVar(value=ocr_available())
+        self.full_ocr = tk.BooleanVar()
         self.show_labels = tk.BooleanVar()
         self.show_leaders = tk.BooleanVar()
-        ttk.Checkbutton(bar,text="PaddleOCR",variable=self.use_ocr,command=self.refresh_labels).pack(side="left")
+        ttk.Checkbutton(bar,text="OCR",variable=self.use_ocr,command=self.refresh_labels).pack(side="left")
+        ttk.Checkbutton(bar,text="Full OCR",variable=self.full_ocr,command=self.refresh_labels).pack(side="left")
         button("Detect text",self.detect_text)
         button("Cancel OCR",self.cancel_ocr)
         for title,flag in [('Show labels',self.show_labels),('Show leaders',self.show_leaders)]:
@@ -220,7 +225,7 @@ class Desk(tk.Tk):
         if not self.doc:
             return
         self.cancel_ocr()
-        boxes = self.ocr_cache.get(self.index,[]) if self.use_ocr.get() else []
+        boxes = self.ocr_cache.get((self.index,self.full_ocr.get()),[]) if self.use_ocr.get() else []
         self.labels = collect(self.callout_paths,boxes)
         unsure = sum(l.conflict or l.confidence<.8 for l in self.labels)
         self.notice.configure(text=f"{len(self.labels)} MEP labels · {len(boxes)} OCR boxes · {unsure} uncertain labels")
@@ -236,11 +241,12 @@ class Desk(tk.Tk):
         if self.ocr_job is not None:
             self.notice.configure(text="OCR already running. Wait or cancel before starting another trace.")
             return
-        if not self.use_ocr.get() or self.index in self.ocr_cache:
+        key = self.index,self.full_ocr.get()
+        if not self.use_ocr.get() or key in self.ocr_cache:
             self.refresh_labels()
             action()
             return
-        job = self.ocr_job = scan(self.page,self.callout_paths)
+        job = self.ocr_job = scan(self.page,self.callout_paths,full=key[1])
         def step():
             if self.ocr_job is not job:
                 return
@@ -248,8 +254,10 @@ class Desk(tk.Tk):
                 progress = next(job)
             except StopIteration as finished:
                 self.ocr_job = None
-                self.ocr_cache[self.index] = finished.value
+                status = self.notice.cget('text')
+                self.ocr_cache[key] = finished.value
                 self.refresh_labels()
+                self.notice.configure(text=status+' · '+self.notice.cget('text'))
                 action()
             except Exception as error:
                 self.ocr_job = None
@@ -259,7 +267,7 @@ class Desk(tk.Tk):
                     action()
             else:
                 self.notice.configure(text=progress)
-                self.after(120 if progress.startswith('Paddle') else 1,step)
+                self.after(120 if progress.startswith(('ONNX','Windows ML','OCR ·')) else 1,step)
         self.after(1,step)
 
     def report_callback_exception(self,kind,error,tb):

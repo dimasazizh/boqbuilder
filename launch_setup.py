@@ -1,42 +1,38 @@
-"""Prepare a source checkout without invoking PyInstaller or build.ps1."""
-from importlib.metadata import distributions
+"""Provision one project-local environment for source runs and packaging."""
+import os
 from pathlib import Path
 import subprocess
 import sys
 
-
 ROOT = Path(__file__).resolve().parent
-OCR = ROOT / 'build' / 'ocr'
+ENV = ROOT/'.boq-env'
+PYTHON = ENV/'Scripts/python.exe'
 
 
-def run(python, *args):
-    subprocess.run([python, '-I', '-B', *args], cwd=ROOT, check=True)
+def prepare(ocr=True):
+    if sys.version_info[:2] != (3,12) or sys.maxsize<=2**32:
+        raise SystemExit('Use 64-bit Python 3.12 with Tk.')
+    if os.environ.get('BOQ_OCR_DEVICE','auto').lower() not in ('auto','winml','nvidia','amd','intel','cpu'):
+        raise SystemExit('Choose auto, winml, nvidia, amd, intel or cpu.')
+    if not PYTHON.is_file():
+        subprocess.run([sys.executable,'-I','-m','venv',ENV],check=True)
+    pip = [PYTHON,'-I','-m','pip','--disable-pip-version-check','install','--quiet']
+    requirements = ['-r','requirements.txt']
+    if ocr:
+        requirements.extend(['-r','requirements-winml.txt'])
+    print('Checking shared BOQBuilder dependencies ...',flush=True)
+    subprocess.run(pip+requirements,cwd=ROOT,check=True)
+    if ocr:
+        # Only the ONNX weights. The package's default runtime conflicts with Windows ML.
+        subprocess.run(pip+['--no-deps','rapidocr-onnxruntime==1.4.4'],check=True)
+        folder = ENV/'Lib/site-packages/rapidocr_onnxruntime/models'
+        for kind in ('det','rec'):
+            if not any(folder.glob(f'*{kind}*.onnx')):
+                raise SystemExit(f'Missing {kind} weights in {folder}')
 
 
-def prepare():
-    if sys.version_info < (3, 12) or sys.maxsize <= 2**32:
-        raise SystemExit('Use 64-bit Python 3.12 with Tk to launch BOQBuilder.')
-    deps = ROOT / '.deps'
-    pins = (ROOT / 'requirements.txt').read_text().splitlines()
-    installed = {f"{d.name}=={d.version}".lower() for d in distributions(path=[str(deps)])}
-    if any(pin.lower() not in installed for pin in pins if pin and not pin.startswith('#')):
-        print('Installing viewer dependencies in .deps ...', flush=True)
-        run(sys.executable, '-m', 'pip', '--disable-pip-version-check', 'install',
-            '--target', deps, '--upgrade', '-r', 'requirements.txt')
-
-    worker = OCR / 'Scripts' / 'python.exe'
-    if not worker.is_file():
-        print('Creating the local PaddleOCR environment ...', flush=True)
-        run(sys.executable, '-m', 'venv', OCR)
-    print('Checking PaddleOCR dependencies ...', flush=True)
-    # Let pip resolve missing transitive dependencies as well as the two pins.
-    run(worker, '-m', 'pip', '--disable-pip-version-check', 'install',
-        '--quiet', '-r', 'requirements-ocr.txt')
-    run(worker, ROOT / 'ocr_worker.py', '--prepare')
-
-
-if __name__ == '__main__':
+if __name__=='__main__':
     try:
-        prepare()
+        prepare('--no-ocr' not in sys.argv)
     except subprocess.CalledProcessError as exc:
-        raise SystemExit(f'Setup failed (exit {exc.returncode}). Check the Python installation and internet connection.')
+        raise SystemExit(f'Setup failed (exit {exc.returncode}). Check Python and internet access.')

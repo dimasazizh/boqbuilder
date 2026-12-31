@@ -1,0 +1,4 @@
+# One runtime for Windows ML providers and plain CPU inference.
+# The bindings pin their exact onnxruntime-windowsml build (1.25.2.202605110140).
+wasdk-Microsoft.Windows.AI.MachineLearning[all]==2.3.0
+wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap==2.3.0

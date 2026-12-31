@@ -1,0 +1,33 @@
+[ <<
+    /Subtype /Text
+    /Name (Remarks)
+    /DisplayOrder 2
+    /Multiline false
+  >> <<
+    /Subtype /Text
+    /Name (Dia.)
+    /DisplayOrder -1
+    /Deleted true
+    /Multiline false
+  >> <<
+    /Subtype /Text
+    /Name (Specification)
+    /DisplayOrder 3
+    /Multiline false
+  >> <<
+    /Subtype /Choice
+    /Name (System)
+    /DisplayOrder 0
+    /Format /Normal
+    /Precision 2
+    /Items [ (Chilled Water) (Condenser Water) (VRF / Split AC) (Drain) ]
+    /DefaultValues [ ]
+    /AllowCustom false
+  >> <<
+    /Subtype /Number
+    /Name (Diameter)
+    /DisplayOrder 1
+    /Format /Normal
+    /Precision 0
+    /Totals false
+  >> ]

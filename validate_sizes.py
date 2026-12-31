@@ -68,7 +68,7 @@ def run(ocr=False,network=False):
                             except StopIteration as done:
                                 boxes = done.value
                                 break
-                            if progress.startswith('Paddle'):
+                            if progress.startswith(('ONNX','Windows ML','OCR ·')):
                                 time.sleep(.2)
                     labels = collect(text_paths,boxes)
                     if network:
@@ -126,6 +126,6 @@ def run(ocr=False,network=False):
 if __name__=='__main__':
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument('--ocr',action='store_true',help='Include local PaddleOCR')
+    parser.add_argument('--ocr',action='store_true',help='Include local ONNX OCR')
     parser.add_argument('--network',action='store_true',help='Score Trace pipe network independently of floor transfer')
     run(**vars(parser.parse_args()))
