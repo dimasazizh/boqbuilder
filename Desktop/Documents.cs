@@ -254,16 +254,18 @@ sealed partial class Studio
         return batch.Length;
     }
 
-    async Task Batch(Func<int,Task<int>> operation)
+    async Task Batch(Func<int,Task<int>> operation,Action<int,int,int>? onPage=null)
     {
         var targets=Targets().ToArray();
         int added=0,done=0;
         var errors=new List<string>();
         try
         {
-            foreach(int n in targets)
+            for(int index=0;index<targets.Length;index++)
             {
                 if(engine.Cancel) break;
+                int n=targets[index];
+                onPage?.Invoke(n,index,targets.Length);
                 Tell($"Processing page {n+1} …");
                 try
                 {
@@ -272,9 +274,12 @@ sealed partial class Studio
                         double ratio=await engine.Ask<double>(new {op="ratio",page=n});
                         if(ratio>0) Page(n).Automatic=new Scale(ratio,ratio,2);
                     }
+                    if(engine.Cancel) break;
                     added+=await operation(n);
+                    if(engine.Cancel) break;
                     done++;
                 }
+                catch(InvalidOperationException) when(engine.Cancel) { break; }
                 catch(InvalidOperationException ex) when(targets.Length>1)
                 {
                     errors.Add($"Page {n+1} · {ex.Message}");
@@ -328,15 +333,20 @@ sealed partial class Studio
         var selected=layer.SelectedItem as string;
         bool use=ocr.IsChecked==true, scanAll=full.IsChecked==true;
         if(mode=="labels") labels.IsChecked=true;
+        if(mode is "labels" or "auto" || use) BeginGpuOperation();
+        async Task<int> ProcessPage(int n)
+        {
+            var result=await engine.Ask<Trace>(new {op="trace",page=n,mode,allSystems=traceAll,subject=name,layer=selected,ocr=use,full=scanAll});
+            if(engine.Cancel) return 0;
+            if(result.Labels!=null) Page(n).Labels=result.Labels;
+            return mode=="labels" ? Page(n).Labels.Length : Add(n,result.Marks,mode is "lines" or "pair" ? selected : null);
+        }
         try
         {
-            await Batch(async n=>{
-                var result=await engine.Ask<Trace>(new {op="trace",page=n,mode,allSystems=traceAll,subject=name,layer=selected,ocr=use,full=scanAll});
-                if(result.Labels!=null) Page(n).Labels=result.Labels;
-                return mode=="labels" ? Page(n).Labels.Length : Add(n,result.Marks,mode is "lines" or "pair" ? selected : null);
-            });
+            if(mode=="auto") await AutoTraceDialog(ProcessPage);
+            else await Batch(ProcessPage);
         }
-        catch { provider.Text=engine.Cancel ? "OCR · Cancelled" : "Trace failed"; throw; }
+        catch { provider.Text=engine.Cancel ? "Cancelled" : "Trace failed"; throw; }
     }
 
     static bool Flagged(Mark m)=>m.Status is "unresolved" or "conflict" or "connection";

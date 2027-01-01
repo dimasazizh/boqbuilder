@@ -68,6 +68,7 @@ sealed partial class Studio : Window
         view.Drawn = (mode,c) => Run(()=>Draw(mode,c));
         view.Remove = i => { if (!busy) { State.Replace(State.Marks.Where((_,n)=>n!=i).ToArray()); Update(); } };
         engine.Progress = Tell;
+        engine.Fallback = RecordFallback;
         engine.Provider = name=>provider.Text=name.StartsWith("MEP") ? name : "OCR · "+name;
         labels.IsCheckedChanged += (_,_) => { view.Labels=labels.IsChecked==true; view.InvalidateVisual(); };
         leaders.IsCheckedChanged += (_,_) => { view.Leaders=leaders.IsChecked==true; view.InvalidateVisual(); };
@@ -115,8 +116,7 @@ sealed partial class Studio : Window
             Mode(Tool.Symbols,"Find symbols","M2 7V2H7 M15 2H20V7 M2 15V20H7 M15 20H20V15 M15 11A4 4 0 1 1 7 11A4 4 0 1 1 15 11"),
             Mode(Tool.Count,"Count","M11 2L20 19H2Z M8 13H14 M11 10V16"),
             Mode(Tool.Line,"Polylength","M2 18L8 5L15 13L20 2"),
-            Mode(Tool.Area,"Area","M2 8L12 2L20 9V19H2Z"),
-            ToolButton("Set scale","M2 16L16 2L20 6L6 20Z M6 12L9 15 M10 8L13 11 M14 4L17 7",()=>sidebar.SelectedIndex=4));
+            Mode(Tool.Area,"Area","M2 8L12 2L20 9V19H2Z"));
         matching.Children.Add(Text("Match %   "));
         matching.Children.Add(score);
         markLabel.Watermark="Optional label";
@@ -136,19 +136,27 @@ sealed partial class Studio : Window
         }
         DockPanel.SetDock(legend,Dock.Right);
         provider.FontWeight=FontWeight.SemiBold;
+        provider.MaxWidth=380;
+        provider.TextTrimming=TextTrimming.CharacterEllipsis;
+        provider.PropertyChanged+=(_,e)=>{
+            if(e.Property==TextBlock.TextProperty) ToolTip.SetTip(provider,provider.Text);
+        };
         provider.Margin=new Thickness(12,0,0,0);
         DockPanel.SetDock(provider,Dock.Right);
         status.TextTrimming=TextTrimming.CharacterEllipsis;
-        footer.Child=new StackPanel { Spacing=1,Children={new DockPanel {Children={provider,status}},new DockPanel {Children={legend,notice}}} };
+        fallbackButton=Btn("GPU fallback details",ShowFallbacks);
+        fallbackButton.IsVisible=false;
+        DockPanel.SetDock(fallbackButton,Dock.Right);
+        footer.Child=new StackPanel { Spacing=1,Children={new DockPanel {Children={fallbackButton,provider,status}},new DockPanel {Children={legend,notice}}} };
         footer.Padding=new Thickness(10,2);
         thumbScroll.Content=thumbs;
         thumbScroll.ScrollChanged += (_,_)=>QueueThumbs();
         thumbTimer.Tick += async (_,_)=>{ thumbTimer.Stop(); await LoadThumbs(); };
         void Tab(string title,string path,Control content)
         {
-            var icon=new ShapePath {Data=Geometry.Parse(path),Width=16.5,Height=16.5,Stretch=Stretch.Uniform,StrokeThickness=1.2};
+            var icon=new ShapePath {Data=Geometry.Parse(path),Width=13.2,Height=13.2,Stretch=Stretch.Uniform,StrokeThickness=1.2};
             icons.Add(icon);
-            var tab=new TabItem {Header=icon,Content=content,Padding=new Thickness(6)};
+            var tab=new TabItem {Header=icon,Content=content,Padding=new Thickness(4.8,4),MinHeight=0,MinWidth=0};
             ToolTip.SetTip(tab,title);
             Avalonia.Automation.AutomationProperties.SetName(tab,title);
             sidebar.Items.Add(tab);
@@ -191,23 +199,37 @@ sealed partial class Studio : Window
         welcomePanel=start;
         DockPanel.SetDock(header,Dock.Top);
         DockPanel.SetDock(footer,Dock.Bottom);
-        var navigation=Row(
+        var fitButtons=Row(
             ToolButton("Fit width","M2 3V19 M20 3V19 M3 11H19 M7 7L3 11L7 15 M15 7L19 11L15 15",()=>view.Fit(true)),
             ToolButton("Fit page","M5 2H17V20H5Z M8 5H14 M8 17H14",()=>view.Fit(false)),
             ToolButton("Rotate left","M3 10C3 0 19 0 19 11C19 16 15 19 11 19 M2 4L3 10L9 9",()=>Rotate(-90)),
-            ToolButton("Rotate right","M19 10C19 0 3 0 3 11C3 16 7 19 11 19 M20 4L19 10L13 9",()=>Rotate(90)),
-            Divider(),
+            ToolButton("Rotate right","M19 10C19 0 3 0 3 11C3 16 7 19 11 19 M20 4L19 10L13 9",()=>Rotate(90)),dimensions);
+        var zoomButtons=Row(
             ToolButton("Zoom out","M16 9A7 7 0 1 1 2 9A7 7 0 1 1 16 9 M5 9H13 M14 14L20 20",()=>view.Zoom(.8)),
             zoom,
-            ToolButton("Zoom in","M16 9A7 7 0 1 1 2 9A7 7 0 1 1 16 9 M5 9H13 M9 5V13 M14 14L20 20",()=>view.Zoom(1.25)),
-            Divider(),Btn("First",()=>Run(()=>Go(0))),
-            Divider(),Text("Page"),number,total,
+            ToolButton("Zoom in","M16 9A7 7 0 1 1 2 9A7 7 0 1 1 16 9 M5 9H13 M9 5V13 M14 14L20 20",()=>view.Zoom(1.25)));
+        var pageButtons=Row(
+            Btn("First",()=>Run(()=>Go(0))),
             ToolButton("Previous page","M19 11H3 M10 4L3 11L10 18",()=>Run(()=>Go(page-1))),
+            Text("Page"),number,total,
             ToolButton("Next page","M3 11H19 M12 4L19 11L12 18",()=>Run(()=>Go(page+1))),
-            Btn("Last",()=>Run(()=>Go((doc?.Count ?? 1)-1))),Divider(),dimensions);
+            Btn("Last",()=>Run(()=>Go((doc?.Count ?? 1)-1))));
+        fitButtons.HorizontalAlignment=HorizontalAlignment.Left;
+        pageButtons.HorizontalAlignment=HorizontalAlignment.Center;
+        DockPanel.SetDock(zoomButtons,Dock.Right);
+        var viewControls=new DockPanel {Children={zoomButtons,fitButtons}};
+        var navigation=new Grid {RowDefinitions=new RowDefinitions("Auto,Auto"),
+            Children={viewControls,pageButtons}};
+        void ArrangeNavigation()
+        {
+            double sideWidth=Math.Max(fitButtons.Bounds.Width,zoomButtons.Bounds.Width);
+            Grid.SetRow(pageButtons,navigation.Bounds.Width<2*sideWidth+pageButtons.Bounds.Width ? 1 : 0);
+        }
+        foreach(var group in new Control[]{navigation,fitButtons,zoomButtons,pageButtons})
+            group.SizeChanged+=(_,_)=>ArrangeNavigation();
         DockPanel.SetDock(navigation,Dock.Bottom);
         var viewer=new DockPanel {Children={navigation,center}};
-        Content=Frame(this,new DockPanel { Children={header,footer,Workspace(viewer)} });
+        Content=new DockPanel { Children={header,footer,Workspace(viewer)} };
         if(prefs!=null) RestorePanels(prefs);
         workspace.SizeChanged+=(_,_)=>{
             if(workspace.Bounds.Width<650 || workspace.Bounds.Height<260) return;

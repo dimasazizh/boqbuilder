@@ -1,6 +1,7 @@
 """Read the tower's single-stroke CAD lettering without using PDF annotations."""
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 
@@ -143,6 +144,9 @@ def split_tees(rows):
     endpoints = defaultdict(set)
     for _,layer,_,points in rows:
         endpoints[layer].update(node(p) for p in (points[0],points[-1]))
+    # Search along the narrower axis, retaining the exact projection test below.
+    axes = {layer:(sorted(points),sorted((y,x) for x,y in points))
+            for layer,points in endpoints.items()}
     for system,layer,_,points in rows:
         for a,b in zip(points,points[1:]):
             a,b = node(a),node(b)
@@ -151,10 +155,17 @@ def split_tees(rows):
             if not norm:
                 continue
             cuts = [(0,a),(1,b)]
-            for p in endpoints[layer]:
+            axis = int(abs(dy)<abs(dx))
+            ordered = axes[layer][axis]
+            low,high = sorted((a[axis],b[axis]))
+            first = bisect_left(ordered,(low-.06,))
+            last = bisect_right(ordered,(high+.06,math.inf))
+            tolerance = .06*math.sqrt(norm)
+            for point in ordered[first:last]:
+                p = point[::-1] if axis else point
                 x,y = p[0]-a[0],p[1]-a[1]
                 t = (x*dx+y*dy)/norm
-                if 0<t<1 and abs(x*dy-y*dx)<.06*math.sqrt(norm):
+                if 0<t<1 and abs(x*dy-y*dx)<tolerance:
                     cuts.append((t,p))
             cuts.sort()
             for (_,start),(_,end) in zip(cuts,cuts[1:]):

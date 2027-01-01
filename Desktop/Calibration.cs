@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using System.Globalization;
@@ -16,7 +17,7 @@ sealed partial class Studio
             SizeToContent=SizeToContent.WidthAndHeight,CanResize=false,
             ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner
         };
-        window.Content=Frame(window,new Border {Padding=new Thickness(22),Child=body});
+        window.Content=new Border {Padding=new Thickness(22),Child=body};
         return window;
     }
 
@@ -87,11 +88,15 @@ sealed partial class Studio
         var yPaperUnit=Unit(1);
         var yReal=Field(((current?.Y ?? 100)/100).ToString("G12"),125);
         var yUnit=Unit(2);
-        var yRow=Row(Text("Y"),yPaper,yPaperUnit,Text("="),yReal,yUnit);
+        static StackPanel LengthGroup(TextBox amount,ComboBox unit)=>new()
+        {
+            Orientation=Orientation.Horizontal,Spacing=4,Children={amount,unit}
+        };
+        var yRow=Row(Text("Y"),LengthGroup(yPaper,yPaperUnit),Text("="),LengthGroup(yReal,yUnit));
         separate.IsChecked=measured==null && current!=null && current.X!=current.Y;
         yRow.IsVisible=separate.IsChecked==true;
         separate.IsCheckedChanged+=(_,_)=>yRow.IsVisible=separate.IsChecked==true;
-        var xRow=Row(Text("X"),paper,paperUnit,Text("="),real,realUnit);
+        var xRow=Row(LengthGroup(paper,paperUnit),Text("="),LengthGroup(real,realUnit));
         void Sync()
         {
             bool editing=custom.IsChecked==true;
@@ -162,10 +167,15 @@ sealed partial class Studio
         body.Children.Add(yRow);
         body.Children.Add(Row(Text("Precision (m)"),precision));
         body.Children.Add(error);
-        var apply=Btn("Apply scale",()=>Guard(()=>Apply(false)));
-        apply.Background=Brush.Parse("#006da8");
-        apply.Foreground=Brushes.White;
-        var actions=Row(Btn("Restore automatic",()=>Guard(()=>Apply(true))),Btn("Cancel",()=>{Choose(Tool.Pan); SetScale(null);}),apply);
+        foreach(var field in new Control[]{range,paper,real,yPaper,yReal,list,paperUnit,realUnit,yPaperUnit,yUnit,precision,preset,custom})
+        {
+            field.KeyDown+=(_,e)=>{
+                if(e.Key!=Key.Enter || field is ComboBox {IsDropDownOpen:true}) return;
+                e.Handled=true;
+                Guard(()=>Apply(false));
+            };
+        }
+        var actions=Row(Btn("Auto Scale",()=>Guard(()=>Apply(true))));
         actions.HorizontalAlignment=HorizontalAlignment.Right;
         body.Children.Add(actions);
         if(measured!=null) sidebar.SelectedIndex=4;

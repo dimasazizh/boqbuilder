@@ -104,6 +104,7 @@ def session(path,device):
         if provider not in ort.get_available_providers():
             raise RuntimeError('Core ML is unavailable in this ONNX Runtime')
         result = ort.InferenceSession(str(path),providers=[provider,'CPUExecutionProvider'])
+        result.disable_fallback()
         if provider not in result.get_providers():
             raise RuntimeError('Core ML initialization failed')
         return result

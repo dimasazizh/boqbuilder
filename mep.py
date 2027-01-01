@@ -17,6 +17,7 @@ import pymupdf as pdf
 from revu import measured_area, measured_length
 from takeoff import centers, layers, symbol_image
 from learn import active_model, progress
+from gpu_images import Images, peaks, failure_reason
 
 # Exact layer mappings supplied by the project take priority over these tokens.
 SYSTEMS = {
@@ -102,7 +103,7 @@ def sample_key(page,line,coords):
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def extract(page,marks,lines,image=None):
+def extract(page,marks,lines,image=None,images=None):
     # Spatial index avoids comparing every annotated route to every CAD segment.
     index = defaultdict(list)
     for layer,segments in (lines.items() if any(m["line"] for m in marks) else ()):
@@ -111,6 +112,7 @@ def extract(page,marks,lines,image=None):
             steps = max(1,math.ceil(length/16))
             for cell in {(int((a+(c-a)*i/steps)//16),int((b+(d-b)*i/steps)//16)) for i in range(steps+1)}:
                 index[cell].append((layer,a,b,(c-a)/length,(d-b)/length,length))
+    patches = []
     for m in marks:
         coords = m['coords']
         name = m['subject'].strip()
@@ -145,14 +147,36 @@ def extract(page,marks,lines,image=None):
             gray,z = image
             x,y,r,b = [max(0,round(v*z)) for v in coords]
             patch = gray[y:b,x:r]
-            if min(patch.shape)<6 or max(patch.shape)>700 or patch.std()<6:
+            if min(patch.shape)<6 or max(patch.shape)>700:
                 continue
-            patch = cv2.resize(patch,(48,48),interpolation=cv2.INTER_AREA)
-            item.update(patch=base64.b64encode(patch.tobytes()).decode(),
-                        size=[round((r-x)/z,2),round((b-y)/z,2)],legend=m.get('legend',False))
+            item.update(size=[round((r-x)/z,2),round((b-y)/z,2)],legend=m.get('legend',False))
+            patches.append((sample_key(page,False,coords),item,(x,y,patch.shape[1],patch.shape[0])))
+            continue
         else:
             continue
         yield sample_key(page,m["line"],coords),item
+    if patches and images:
+        images.request('sheet',gray)
+        images.status('Symbol crops and preprocessing')
+    for start in range(0,len(patches),256):
+        batch = patches[start:start+256]
+        encoded = None
+        if images:
+            encoded = images.request('patches',args=[box for _,_,box in batch])
+            if encoded is None:
+                images.status('Symbol crops and preprocessing')
+        for i,(key,item,(x,y,w,h)) in enumerate(batch):
+            if encoded is None:
+                patch = gray[y:y+h,x:x+w]
+                if patch.std()<6:
+                    continue
+                patch = cv2.resize(patch,(48,48),interpolation=cv2.INTER_AREA)
+                item['patch'] = base64.b64encode(patch.tobytes()).decode()
+            elif encoded[i] is None:
+                continue
+            else:
+                item['patch'] = encoded[i]
+            yield key,item
 
 
 def fit(groups,root):
@@ -167,17 +191,17 @@ def fit(groups,root):
             cmd = [sys.executable]
             if not getattr(sys,'frozen',False):
                 cmd.extend(['-B',str(Path(__file__).with_name('engine.py'))])
-            worker = subprocess.run(cmd+['--fit-gpu',str(root)],capture_output=True,
+            # Inherit the training progress pipe so the device appears during fitting.
+            device('Preparing model fitting · CPU')
+            subprocess.run(cmd+['--fit-gpu',str(root)],stderr=subprocess.PIPE,
                                     timeout=90,check=True,encoding='utf8',errors='replace')
             result = np.load(root/'centroids.npy',allow_pickle=False)
             if (result.shape!=(len(groups),data.shape[1]) or not np.isfinite(result).all()
                     or not np.allclose(result[:,::97],np.stack([g[:,::97].mean(0) for g in groups]),atol=.001)):
                 raise ValueError('Invalid GPU output')
-            device = next(line for line in worker.stdout.splitlines() if line.startswith('DEVICE|'))
-            print(device,flush=True)
             return result
-        except (StopIteration,MemoryError,OSError,subprocess.SubprocessError,ValueError,IndexError,EOFError):
-            print('DEVICE|Model fitting · CPU fallback (GPU unavailable or failed)',flush=True)
+        except (MemoryError,OSError,subprocess.SubprocessError,ValueError,IndexError,EOFError) as error:
+            device('Model fitting · CPU fallback · '+failure_reason(error))
         finally:
             for file in ('samples.npy','offsets.npy','centroids.npy'):
                 (root/file).unlink(missing_ok=True)
@@ -233,14 +257,15 @@ def compile_model(model,root=None):
             patch=base64.b64encode(mean.astype(np.uint8).tobytes()).decode()))
 
 
-def detect_symbols(page,templates,threshold=.84,notify=None):
+def detect_symbols(page,templates,threshold=.84,notify=None,images=None):
     if not templates:
         return
     gray,z = symbol_image(page)
+    if images:
+        images.request('sheet',gray)
+        images.status('Matching symbols')
     candidates = []
     for number,t in enumerate(templates,1):
-        if notify:
-            notify(f"Matching symbols · {number}/{len(templates)}")
         base = np.frombuffer(base64.b64decode(t['patch']),np.uint8).reshape(48,48)
         w,h = [round(v*z) for v in t['size']]
         if min(w,h)<5 or max(w,h)>1600:
@@ -253,13 +278,20 @@ def detect_symbols(page,templates,threshold=.84,notify=None):
             if image.std()<5 or h>gray.shape[0] or w>gray.shape[1] or image.tobytes() in seen:
                 continue
             seen.add(image.tobytes())
-            scores = cv2.matchTemplate(gray,image,cv2.TM_CCOEFF_NORMED)
-            maxima = cv2.dilate(scores,np.ones((max(3,h//2),max(3,w//2)),np.uint8))
-            ys,xs = np.where((scores>=threshold)&(scores==maxima))
-            for k in np.argsort(scores[ys,xs])[-2000:]:
-                x,y = int(xs[k]),int(ys[k])
-                candidates.append((float(scores[y,x]),t['rejected'],t['subject'],x,y,w,h))
-            del scores,maxima
+            if notify:
+                notify(f"Matching symbol {number}/{len(templates)} · {rotation*90}°",
+                       (number-1)*4+rotation,len(templates)*4+1)
+            matches = images.request('match',image,threshold) if images else None
+            if matches is None:
+                if images:
+                    images.status('Matching symbols')
+                matches = peaks(cv2.matchTemplate(gray,image,cv2.TM_CCOEFF_NORMED),image.shape,threshold)
+            for x,y,score in matches:
+                candidates.append((score,t['rejected'],t['subject'],x,y,w,h))
+    if notify:
+        if images:
+            images.report('Filtering matches · CPU')
+        notify('Filtering matches',len(templates)*4,len(templates)*4+1)
     occupied = defaultdict(list)
     for score,negative,name,x,y,w,h in sorted(candidates,reverse=True):
         a,b = x+w/2,y+h/2
@@ -293,8 +325,8 @@ def network(segments):
             yield ('Tee' if n==3 else 'Cross'),x,y
 
 
-def trace(page,lines,model,subject=None,notify=None):
-    for name,line,coords,source,layer in proposals(page,lines,model,notify):
+def trace(page,lines,model,subject=None,notify=None,images=None):
+    for name,line,coords,source,layer in proposals(page,lines,model,notify,images):
         if model['feedback']:
             edit = model['feedback'].get(sample_key(page,line,coords))
             if edit:
@@ -305,11 +337,15 @@ def trace(page,lines,model,subject=None,notify=None):
             yield name,line,coords,source,layer
 
 
-def proposals(page,lines,model,notify):
-    for layer,segments in lines.items():
+def proposals(page,lines,model,notify,images=None):
+    templates = model['templates']
+    total = len(lines)+4*len(templates)+2
+    for index,(layer,segments) in enumerate(lines.items()):
         rule = model['routes'].get(layer,default_rule(layer))
         if not rule or rule['kind']=='ignore':
             continue
+        if notify:
+            notify(f'Tracing CAD layer {index+1}/{len(lines)}',index,total)
         name = rule['subject']
         runs = sorted(centers(segments) if rule['kind']=='duct' else segments)
         for coords in runs:
@@ -317,8 +353,14 @@ def proposals(page,lines,model,notify):
         for fitting,x,y in network(runs):
             label = name+' '+fitting
             yield label,False,[x-4,y-4,x+4,y+4],'Junction',layer
-    for name,box,score in detect_symbols(page,model['templates'],notify=notify):
+    if notify and templates:
+        notify('Rendering sheet for symbol matching',len(lines),total)
+    def symbol_progress(message,done,steps):
+        notify(message,total-steps+done,total)
+    for name,box,score in detect_symbols(page,templates,notify=symbol_progress if notify else None,images=images):
         yield name,False,box,f'Symbol {score:.0%}',None
+    if notify:
+        notify('Finalizing results',total,total)
 
 
 def read_model():
@@ -342,7 +384,20 @@ def learn_selected(page,marks,lines):
     return len(updates)
 
 
+def device(label):
+    print('DEVICE|'+label,flush=True)
+
+
 def run_training(folder,output):
+    images = Images(device)
+    try:
+        _train(folder,output,images)
+    finally:
+        images.close()
+
+
+def _train(folder,output,images):
+    device('Reading plans and legends · CPU')
     folder = Path(folder).resolve()
     root = Path(output)/'model'
     root.mkdir(parents=True,exist_ok=False)
@@ -379,6 +434,8 @@ def run_training(folder,output):
             continue
         with pdf.open(path) as doc:
             for page in doc:
+                progress('Extracting examples',done,total)
+                device('PDF, legends and CAD extraction · CPU')
                 page.set_rotation(0)
                 marks = list(examples(page))
                 legend = LEGEND.search(' '.join(path.relative_to(folder).parts)) or re.search(
@@ -387,14 +444,14 @@ def run_training(folder,output):
                 if legend:
                     marks.extend(legend_rows(page,image))
                 lines = training_lines(page)
-                samples = dict(extract(page,marks,lines,image))
+                samples = dict(extract(page,marks,lines,image,images))
                 model['samples'].update(samples)
                 model['dataset'].append(dict(file=str(path.relative_to(folder)),page=page.number+1,
                     examples=len(samples),legends=sum(bool(i.get('legend')) for i in samples.values()),
                     layers=sorted(lines)))
                 done+=1
-                progress('Extracting examples',done,total)
     model['samples'].update(model['feedback'])
+    device('Grouping examples · CPU')
     progress('Fitting MEP model',done,total)
     compile_model(model,root)
     route_rules = (model['routes'].get(k,default_rule(k)) for page in model['dataset'] for k in page['layers'])
@@ -402,6 +459,7 @@ def run_training(folder,output):
             r and r['kind']!='ignore' for r in route_rules):
         raise ValueError('No usable examples. Add count boxes, a text legend, annotated CAD lines or systems.csv.')
     done+=max(1,pages//5)
+    device('Model validation · CPU')
     progress('Validating model',done,total)
     model['validation'] = []
     for path,count,valid in jobs:
@@ -411,12 +469,15 @@ def run_training(folder,output):
             for page in doc:
                 page.set_rotation(0)
                 expected = Counter((m['subject'],m['line']) for m in examples(page))
-                found = Counter((name,line) for name,line,*_ in trace(page,training_lines(page),model))
+                device('Validation · PDF and CAD · CPU')
+                found = Counter((name,line) for name,line,*_ in trace(page,training_lines(page),model,images=images))
+                device('Comparing counts · CPU')
                 model['validation'].append(dict(file=str(path.relative_to(folder)),page=page.number+1,
                     counts=[dict(subject=k[0],line=k[1],annotations=expected[k],proposals=found[k])
                             for k in sorted(expected.keys()|found.keys())]))
                 done+=4
                 progress('Comparing held-out sheets',done,total)
+    device('Saving model · CPU')
     (root/'mep.json').write_text(json.dumps(model),encoding='utf8')
     progress('Finished',total,total)
 

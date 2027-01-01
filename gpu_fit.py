@@ -1,6 +1,7 @@
 """Short-lived OpenCL worker. A device/driver failure cannot kill the trainer."""
 import ctypes as c
 import sys
+import os
 import numpy as np
 
 P, I, U, S, B = c.c_void_p, c.c_int, c.c_uint, c.c_size_t, c.c_uint64
@@ -42,7 +43,7 @@ def fit(folder):
         fn.restype = P if handle else I
         value = fn(*args)
         if (not value if handle else value!=0):
-            raise RuntimeError(name)
+            raise RuntimeError(f'OpenCL {name} failed' if handle else f'OpenCL {name} returned {value}')
         return value
 
     platforms = (P*32)()
@@ -59,7 +60,6 @@ def fit(folder):
         raise RuntimeError('No GPU')
     name = c.create_string_buffer(1024)
     call('GetDeviceInfo',[P,U,S,P,P],gpu,0x102b,len(name),name,None)
-    print('DEVICE|Model fitting · GPU · '+name.value.decode('utf8','replace'),flush=True)
     ctx = call('CreateContext',[P,U,P,P,P,P],None,1,c.byref(gpu),None,None,None,handle=True)
     queue = call('CreateCommandQueue',[P,P,B,P],ctx,gpu,0,None,handle=True)
     src = c.c_char_p(SOURCE)
@@ -74,5 +74,8 @@ def fit(folder):
         call('SetKernelArg',[P,U,S,P],kernel,i,c.sizeof(P),c.byref(buf))
     call('SetKernelArg',[P,U,S,P],kernel,3,c.sizeof(I),c.byref(I(data.shape[1])))
     call('EnqueueNDRangeKernel',[P,P,U,P,P,P,U,P,P],queue,kernel,1,None,c.byref(S(result.size)),None,0,None,None)
+    label = name.value.decode('utf8','replace')+f' · PID {os.getpid()}'
+    print('DEVICE|Model fitting · GPU submitted · '+label,flush=True)
     call('EnqueueReadBuffer',[P,P,U,S,S,P,U,P,P],queue,buffers[-1],1,0,result.nbytes,result.ctypes.data,0,None,None)
     np.save(root/'centroids.npy',result)
+    print('DEVICE|Model fitting · GPU computation completed · '+label,flush=True)

@@ -143,7 +143,7 @@ def tiles(page,paths):
             yield (left,top,6),image
 
 
-def scan(page,paths,full=False,on_provider=None):
+def scan(page,paths,full=False,on_provider=None,on_failure=None):
     """Yield progress strings. Closing the iterator cancels and removes temp tiles."""
     start = time.monotonic()
     if not ocr_available():
@@ -177,7 +177,10 @@ def scan(page,paths,full=False,on_provider=None):
             yield 'CAD only · no undecoded text regions'
             return []
         (folder/'tiles.json').write_text(json.dumps(locations))
+        failures = []
         for device in backends():
+            if device=='cpu' and failures and on_failure:
+                on_failure('OCR · CPU fallback · '+' / '.join(failures))
             try:
                 if on_provider:
                     on_provider('Loading '+device.upper())
@@ -186,6 +189,8 @@ def scan(page,paths,full=False,on_provider=None):
             except (OSError,RuntimeError,ValueError) as error:
                 if device=='cpu':
                     raise
+                detail = str(error).strip().splitlines()
+                failures.append(device.upper()+' · '+(detail[-1][:300] if detail else type(error).__name__))
                 try:
                     cache.mkdir(parents=True,exist_ok=True)
                     (cache/f'{device}-error.log').write_text(str(error),encoding='utf8')

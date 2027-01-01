@@ -116,7 +116,8 @@ sealed partial class Studio
         var time=Text("Starting…");
         stage.TextWrapping=time.TextWrapping=TextWrapping.Wrap;
         var progress=new ProgressBar {Minimum=0,Maximum=100,Height=10,IsIndeterminate=true};
-        var body=new StackPanel {Width=420,Spacing=9,Children={stage,device,progress,time}};
+        BeginGpuOperation();
+        var body=new StackPanel {Width=440,Spacing=9,Children={stage,device,FallbackNotice(),progress,time}};
         var dialog=Dialog("Train AUTO TRACE",body);
         bool finished=false,cancelled=false,started=false,activated=false;
         void Cancel()
@@ -158,8 +159,16 @@ sealed partial class Studio
             {
                 if(line.StartsWith("DEVICE|"))
                 {
-                    devices.Add(line[7..]);
-                    device.Text=string.Join(" · ",devices);
+                    string label=line[7..];
+                    int fallback=label.IndexOf("CPU fallback",StringComparison.Ordinal);
+                    if(fallback>=0)
+                    {
+                        RecordFallback(label);
+                        label=label[..fallback]+"CPU fallback";
+                    }
+                    device.Text=label;
+                    if(label.Contains("GPU computation completed") || label.Contains("GPU selected") || fallback>=0)
+                        devices.Add(label);
                     continue;
                 }
                 var parts=line.Split('|');
@@ -184,11 +193,13 @@ sealed partial class Studio
             activated=true;
             try { File.WriteAllText(durationFile,Duration(clock.Elapsed.TotalSeconds)); }
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { Console.Error.WriteLine(ex.Message); }
-            Tell($"Training completed in {Duration(clock.Elapsed.TotalSeconds)} · {device.Text} · {output}");
+            string hardware=devices.Count==0 ? "CPU" : string.Join(" · ",devices);
+            Tell($"Training completed in {Duration(clock.Elapsed.TotalSeconds)} · {hardware} · {output}");
         }
         finally
         {
             timer.Stop();
+            fallbackNotice=null;
             finished=true;
             dialog.Close();
             await closed;

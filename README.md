@@ -80,7 +80,17 @@ Choose **Training folder…** and **Train model**. Start with one unlocked PDF o
 
 Correct the subject or set status to Rejected, then use **Learn selected**. This also accepts selected positive examples. It updates the active model for subsequent traces. Retraining the same folder while that model is active carries the corrections forward. Existing marks stay in place. Remove obsolete results before tracing again. Ordinary edits and deletions do not train the model.
 
-PDF preparation and geometry run on CPU. A separate worker attempts layer probability and symbol prototype fitting on the first system OpenCL GPU, with CPU fallback on failure. Rules alone need no GPU. Small datasets can take longer on GPU due to startup costs. The progress window shows the selected device and an overall estimate using weighted page counts. Cancel retains the previous model. Runs under the account's local BOQBuilder/training folder contain private sample data and paths. Keep them outside distribution folders.
+PDF rendering, legend parsing and CAD geometry run on CPU. For symbol examples, a separate worker uploads each grayscale sheet once and uses OpenCV OpenCL for crop contrast checks and resizing. Validation and MEP AUTO TRACE use the same backend for rotated template matching and peak detection. The GPU name identifies the selected OpenCL device. OpenCV can run individual operations on CPU. If the worker fails or times out, the current batch or rotation retries on CPU and the remaining image work stays on CPU for that run. Layer probabilities and symbol prototypes use an independent OpenCL fitting worker with CPU fallback. No additional driver or GPU library is bundled.
+
+The training window shows the current stage's device and an overall estimate using weighted page counts. Small datasets may spend more time starting the GPU worker than they save. Cancel retains the previous model. Runs under the account's local BOQBuilder/training folder contain private sample data and paths. Keep them outside distribution folders.
+
+### Checking GPU activity
+
+In Windows Task Manager open **Details** and enable **PID**, **GPU** and **GPU engine**. Match the PID in the training or AUTO TRACE window while symbol processing runs. Each sheet in AUTO TRACE can start a different worker. The desktop UI also uses graphics resources, so check the worker PID specifically. Short operations can finish between samples.
+
+**OpenCL GPU selected** reports a GPU context. It cannot confirm every OpenCV operation ran on that GPU. **GPU computation completed** means the fitting kernel completed and its output was read back. A subsequent validation failure still causes a CPU retry. **GPU fallback details** in the status bar lists reported failures for the latest operation, including OCR provider errors when OCR switches to CPU. CPU-only stages and cached results do not trigger a warning.
+
+AUTO TRACE estimates progress from sheets, layers and template rotations. Cancel stops at the next checkpoint, keeps results from completed sheets and discards the unfinished sheet.
 
 For command-line training use `python -B learn.py TRAINING_FOLDER NEW_OUTPUT_FOLDER`. This writes a model without activating it.
 

@@ -47,7 +47,9 @@ sealed class Engine : IDisposable
     bool closed;
     public bool Cancel;
     public Action<string>? Progress;
+    public Action<string,int,int>? TraceProgress;
     public Action<string>? Provider;
+    public Action<string>? Fallback;
 
     internal static ProcessStartInfo StartInfo()
     {
@@ -98,6 +100,11 @@ sealed class Engine : IDisposable
                 if (!line.StartsWith("BOQ:")) continue;
                 using var response = JsonDocument.Parse(line.AsMemory(4));
                 var root = response.RootElement;
+                if(root.TryGetProperty("fallback",out var reason))
+                {
+                    Fallback?.Invoke(reason.GetString()!);
+                    continue;
+                }
                 if (root.TryGetProperty("provider",out var provider))
                 {
                     Provider?.Invoke(provider.GetString()!);
@@ -106,6 +113,9 @@ sealed class Engine : IDisposable
                 if (root.TryGetProperty("progress", out var message))
                 {
                     Progress?.Invoke(message.GetString()!);
+                    TraceProgress?.Invoke(message.GetString()!,
+                        root.TryGetProperty("completed",out var completed) ? completed.GetInt32() : 0,
+                        root.TryGetProperty("total",out var total) ? total.GetInt32() : 0);
                     await p.StandardInput.WriteLineAsync(Cancel ? "cancel" : "continue");
                     continue;
                 }

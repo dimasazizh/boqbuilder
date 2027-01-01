@@ -17,7 +17,8 @@ def send(**message):
 
 
 def recognize(page, paths, full):
-    job = scan(page, paths, full, on_provider=lambda name: send(provider=name))
+    job = scan(page, paths, full, on_provider=lambda name: send(provider=name),
+               on_failure=lambda reason: send(fallback=reason))
     try:
         while True:
             progress = next(job)
@@ -130,11 +131,12 @@ class Engine:
                 grid = grid_scale(page, paths)
                 self.paths = [p for p in paths if p.get('layer')=='0-MSP-VAC-TEXT']
                 self.lines, self.grid = lines, grid
+                self.mep_lines = None
                 self.segments = list(snap_segments(paths))
                 self.index = index
             if op == 'learn':
                 import mep
-                return mep.learn_selected(page,q['marks'],mep.training_lines(page,self.lines))
+                return mep.learn_selected(page,q['marks'],self.model_lines(page))
             if op == 'ratio':
                 return self.grid[0] if self.grid else 0
             if op == 'sheet':
@@ -163,8 +165,14 @@ class Engine:
             if page.rotation != rotation:
                 page.set_rotation(rotation)
 
+    def model_lines(self,page):
+        if self.mep_lines is None:
+            import mep
+            self.mep_lines = mep.training_lines(page,self.lines)
+        return self.mep_lines
+
     def trace(self, page, q):
-        send(provider='CAD only')
+        send(provider='MEP · CAD · CPU' if q['mode']=='auto' else 'CAD only')
         mode, layer, trade = q['mode'], q['layer'], q['subject']
         if mode in ('lines','pair'):
             lines = self.lines.get(layer,())
@@ -177,18 +185,29 @@ class Engine:
             import mep
             model = mep.read_model()
             if model:
-                send(provider='MEP · CAD + symbols')
+                send(provider='MEP · PDF and CAD · CPU')
                 items = []
-                def notify(message):
-                    send(progress=message)
+                def notify(message,completed=0,total=0):
+                    send(progress=message,completed=completed,total=total)
                     if sys.stdin.readline().strip()!='continue':
                         raise RuntimeError('AUTO TRACE cancelled')
                 selected = None if q.get('allSystems') else trade
-                lines = mep.training_lines(page,self.lines)
-                for name,line,coords,method,source in mep.trace(page,lines,model,selected,notify):
-                    item = mark(name,line,coords,method)
-                    item.update(layer=source,status='unresolved')
-                    items.append(item)
+                notify('Preparing CAD geometry')
+                lines = self.model_lines(page)
+                from gpu_images import Images
+                def report(label):
+                    if 'CPU fallback' in label:
+                        send(fallback='AUTO TRACE · '+label)
+                        label = label.split('CPU fallback')[0]+'CPU fallback'
+                    send(provider='MEP · '+label)
+                images = Images(report)
+                try:
+                    for name,line,coords,method,source in mep.trace(page,lines,model,selected,notify,images):
+                        item = mark(name,line,coords,method)
+                        item.update(layer=source,status='unresolved')
+                        items.append(item)
+                finally:
+                    images.close()
                 return dict(marks=items,labels=None)
             import learn
             learn.MODEL = learn.active_model()
@@ -200,6 +219,10 @@ class Engine:
         labels = list(collect(self.paths,boxes))
         routes = []
         if mode == 'auto':
+            send(provider='MEP · Legacy route detection · CPU')
+            send(progress='Detecting routes')
+            if sys.stdin.readline().strip()!='continue':
+                raise RuntimeError('AUTO TRACE cancelled')
             source, rows = learn.detect(trade,page)
             if trade == 'Pipe' and source == 'CAD':
                 routes = pipe_routes(rows,self.paths,labels)
@@ -223,6 +246,9 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--train']:
         from mep import run_training
         run_training(*sys.argv[2:])
+    elif sys.argv[1:2] == ['--gpu-images']:
+        from gpu_images import worker
+        worker()
     elif sys.argv[1:2] == ['--fit-gpu']:
         from gpu_fit import fit
         fit(sys.argv[2])
