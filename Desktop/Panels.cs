@@ -6,6 +6,7 @@ using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.VisualTree;
 
 namespace BOQBuilder;
 
@@ -33,10 +34,10 @@ sealed partial class Studio
     void ToggleSide()
     {
         var col=workspace.ColumnDefinitions[0];
-        if (sidebar.IsVisible) sideWidth=col.Width;
-        bool show=sidebar.IsVisible=!sidebar.IsVisible;
-        col.MinWidth=show ? 275 : 0;
-        col.Width=show ? sideWidth : new GridLength(0);
+        if (sideBody.IsVisible) sideWidth=col.Width;
+        bool show=sideBody.IsVisible=!sideBody.IsVisible;
+        col.MinWidth=show ? 275 : 34;
+        col.Width=show ? sideWidth : new GridLength(34);
         workspace.ColumnDefinitions[1].Width=new GridLength(5);
         QueueThumbs();
     }
@@ -66,7 +67,7 @@ sealed partial class Studio
                 else if(!content.IsVisible) e.Handled=true;
             },Avalonia.Interactivity.RoutingStrategies.Tunnel);
         }
-        HandleBorder(vertical,sidebar,ToggleSide);
+        HandleBorder(vertical,sideBody,ToggleSide);
         HandleBorder(horizontal,panel,ToggleList);
         Grid.SetColumn(vertical,1);
         Grid.SetColumn(drawing,2);
@@ -82,7 +83,7 @@ sealed partial class Studio
         var title=Text("Markups list");
         title.FontWeight=FontWeight.SemiBold;
         title.FontSize=12;
-        var bar=Row(title,filter,kind,ColumnPicker(),RedButton("Edit selected",()=>Run(()=>EditMarks(null))),RedButton("Learn selected",()=>Run(LearnSelected)),count,grouped,fold,Btn("Hide",ToggleList));
+        var bar=Row(title,filter,kind,ColumnPicker(),RedButton("Edit selected",()=>Run(()=>EditMarks(null))),RedButton("Learn selected",()=>Run(LearnSelected)),count,grouped,fold);
         rows.SelectionMode=SelectionMode.Multiple;
         grouped.IsCheckedChanged+=(_,_)=>RefreshList();
         fold.Click+=(_,_)=>{
@@ -93,13 +94,22 @@ sealed partial class Studio
         };
         DockPanel.SetDock(bar,Dock.Top);
         panel.Children.Add(bar);
-        var table=new DockPanel();
-        DockPanel.SetDock(headings,Dock.Top);
-        table.Children.Add(headings);
-        table.Children.Add(rows);
-        // One horizontal viewport keeps the frozen header and virtualized rows aligned.
-        tableScroll.Content=table;
+        tableScroll.Content=headings;
+        DockPanel.SetDock(tableScroll,Dock.Top);
         panel.Children.Add(tableScroll);
+        panel.Children.Add(rows);
+        rows.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty,ScrollBarVisibility.Auto);
+        rows.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty,ScrollBarVisibility.Visible);
+        rows.SetValue(ScrollViewer.AllowAutoHideProperty,false);
+        rows.Loaded+=(_,_)=>{
+            var scroll=rows.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
+            if(scroll==null || scroll==rowScroll) return;
+            rowScroll=scroll;
+            scroll.ScrollChanged+=(_,_)=>{
+                tableScroll.Margin=new Thickness(0,0,Math.Max(0,scroll.Bounds.Width-scroll.Viewport.Width),0);
+                tableScroll.Offset=new Vector(scroll.Offset.X,0);
+            };
+        };
         BuildHeaders();
         rows.Padding=new Thickness(0);
         rows.BorderThickness=new Thickness(0);
@@ -111,7 +121,21 @@ sealed partial class Studio
                 new Setter(ListBoxItem.MinHeightProperty,22d)}
         });
         rows.ItemTemplate=new FuncDataTemplate<Entry>((item,_)=>item==null ? null : BuildRow(item));
+        bool selectingFromDrawing=false;
+        view.SelectionChanged=marks=>{
+            if(!panel.IsVisible) return;
+            selectingFromDrawing=true;
+            try
+            {
+                rows.SelectedItems!.Clear();
+                foreach(var entry in rows.Items.OfType<Entry>())
+                    if(entry.Mark!=null && marks.Contains(entry.Mark)) rows.SelectedItems.Add(entry);
+                if(rows.SelectedIndex>=0) rows.ScrollIntoView(rows.SelectedIndex);
+            }
+            finally { selectingFromDrawing=false; }
+        };
         rows.SelectionChanged+=(_,_)=>{
+            if(selectingFromDrawing) return;
             if (sheet!=null && rows.SelectedItems?.Count==1 && rows.SelectedItem is Entry {Mark: Mark mark} entry)
                 Run(async ()=>{
                     if(entry.PageIndex!=page) await Go(entry.PageIndex,fromList:true);
@@ -128,7 +152,8 @@ sealed partial class Studio
     string[] visibleGroups=[];
     readonly string[] columns=["Subject","Page","Type","Measurement","Status","Source","Label","Author","Date","Color","Layer"];
     readonly Grid headings=new();
-    readonly ScrollViewer tableScroll=new(){HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
+    ScrollViewer? rowScroll;
+    readonly ScrollViewer tableScroll=new(){HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,
         VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
     readonly double[] widths=[240,80,115,185,135,165,140,120,165,95,205];
     readonly List<int> order=[];
@@ -242,8 +267,8 @@ sealed partial class Studio
             if(start==null || !e.GetCurrentPoint(button).Properties.IsLeftButtonPressed) return;
             if(slot<0 && Math.Abs(e.GetPosition(workspace).X-start.Value)<5) return;
             var x=e.GetPosition(tableScroll).X;
-            if(x<20 || x>tableScroll.Bounds.Width-20)
-                tableScroll.Offset=new Vector(Math.Max(0,tableScroll.Offset.X+(x<20 ? -24 : 24)),0);
+            if(rowScroll!=null && (x<20 || x>tableScroll.Bounds.Width-20))
+                rowScroll.Offset=new Vector(Math.Max(0,rowScroll.Offset.X+(x<20 ? -24 : 24)),rowScroll.Offset.Y);
             double remaining=e.GetPosition(headings).X;
             slot=0;
             while(slot<visible.Length && remaining>=widths[visible[slot]]/2)
@@ -285,10 +310,18 @@ sealed partial class Studio
         {
             string key=entry.Cells[0];
             string summary=$"{key} ({entry.Cells[2]})    ·    {entry.Cells[3]}    ·    {entry.Cells[4]}    ·    {entry.Cells[5]}";
-            var toggle=Btn((collapsed.Contains(key) ? "▶  " : "▼  ")+summary,()=>{
+            void Toggle()
+            {
                 if(!collapsed.Add(key)) collapsed.Remove(key);
                 RefreshList();
-            });
+            }
+            var toggle=Btn((collapsed.Contains(key) ? "▶  " : "▼  ")+summary,Toggle);
+            toggle.AddHandler(InputElement.PointerPressedEvent,(_,e)=>{
+                if(!e.GetCurrentPoint(toggle).Properties.IsLeftButtonPressed) return;
+                e.Handled=true;
+                Toggle();
+            },Avalonia.Interactivity.RoutingStrategies.Tunnel);
+            toggle.MinWidth=visible.Sum(i=>widths[i]);
             ToolTip.SetTip(toggle,summary);
             toggle.FontSize=12;
             toggle.FontWeight=FontWeight.SemiBold;

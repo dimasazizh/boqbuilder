@@ -363,8 +363,15 @@ def proposals(page,lines,model,notify,images=None):
         notify('Finalizing results',total,total)
 
 
-def read_model():
-    path = active_model()/'mep.json'
+def read_model(model_id=None):
+    if model_id is not None:
+        if not re.fullmatch('[0-9a-f]{32}',model_id):
+            raise ValueError('Invalid tracing model ID')
+        path = Path(os.environ['BOQ_MODEL_HOME'])/model_id/'model'/'mep.json'
+        if not path.is_file():
+            raise ValueError('The selected tracing model is unavailable.')
+    else:
+        path = active_model()/'mep.json'
     return json.loads(path.read_text(encoding='utf8')) if path.is_file() else None
 
 
@@ -375,6 +382,8 @@ def learn_selected(page,marks,lines):
         raise ValueError('Train a local MEP model first.')
     updates = dict(extract(page,marks,lines))
     if updates:
+        for item in updates.values():
+            item['review_source'] = str(Path(page.parent.name).resolve())
         model['samples'].update(updates)
         model['feedback'].update(updates)
         compile_model(model)
@@ -402,21 +411,43 @@ def _train(folder,output,images):
     root = Path(output)/'model'
     root.mkdir(parents=True,exist_ok=False)
     model = dict(folder=str(folder),samples={},feedback={},rules={},schedule={},dataset=[])
-    previous = read_model()
+    manifest = Path(output)/'input.json'
+    config = json.loads(manifest.read_text(encoding='utf-8-sig')) if manifest.is_file() else None
+    included = set(config['files']) if config is not None else None
+    if config is None:
+        previous = read_model()
+    else:
+        previous = read_model(config['previous']) if config.get('previous') else None
     if previous and previous['folder']==str(folder):
-        model['feedback'] = previous['feedback']
-    for row in table(folder,'systems.csv'):
+        removed = set()
+        if included is not None:
+            old = previous.get('files') or [row['file'] for row in previous['dataset']+previous['validation']]
+            removed = {(folder/name).resolve() for name in set(old)-included}
+        # Legacy feedback lacks provenance. Keep those explicit user decisions.
+        model['feedback'] = {key:item for key,item in previous['feedback'].items()
+                             if not item.get('review_source') or Path(item['review_source']) not in removed}
+    def rows(name):
+        return table(folder,name) if included is None or name in included else ()
+    for row in rows('systems.csv'):
         if not safe(row['subject']) or row['kind'] not in ('line','duct','ignore'):
             raise ValueError('Check systems.csv subject and kind (line, duct or ignore).')
         model['rules'][row['layer']] = row
-    for row in table(folder,'schedule.csv'):
+    for row in rows('schedule.csv'):
         qty = float(row['quantity'])
         if not math.isfinite(qty) or qty<0 or not safe(row['subject']):
             raise ValueError('Invalid schedule subject or quantity')
         key = row['subject']
         model['schedule'][key] = model['schedule'].get(key,0)+qty
     jobs = []
-    for path in sorted(folder.rglob('*')):
+    if included is not None:
+        paths = [folder/name for name in sorted(included)]
+        for path in paths:
+            if not path.resolve().is_relative_to(folder) or not path.is_file():
+                raise ValueError(f'Missing or invalid training file: {path.name}')
+        model['files'] = sorted(included)
+    else:
+        paths = sorted(folder.rglob('*'))
+    for path in paths:
         if path.suffix.lower()!='.pdf' or not path.is_file():
             continue
         with pdf.open(path) as doc:
@@ -513,8 +544,8 @@ def boq(target,pages,compare):
                              expected,totals[key]-expected if expected is not None else None])
     return True
 
-def library():
-    model = read_model()
+def library(model_id=None):
+    model = read_model(model_id)
     if not model:
         return dict(summary='Legacy tower model',subjects=[],pages=[],symbols=[])
     names = {rule['subject'] for rule in model['routes'].values() if rule and rule['kind']!='ignore'}
@@ -535,8 +566,15 @@ def library():
         names.add(t['subject'])
         img = np.frombuffer(base64.b64decode(t['patch']),np.uint8).reshape(48,48)
         symbols.append(dict(name=t['subject'],image=base64.b64encode(cv2.imencode('.png',img)[1]).decode()))
+    files = model.get('files')
+    if files is None:
+        files = sorted({p['file'] for p in model['dataset']+model['validation']})
+        for name,key in [('systems.csv','rules'),('schedule.csv','schedule')]:
+            if model.get(key):
+                files.append(name)
     return dict(summary=f"{model['folder']} · {len(model['feedback'])} reviewed examples · {len(model['schedule'])} scheduled subjects",
-                subjects=sorted(names),pages=rows,symbols=symbols)
+                subjects=sorted(names),pages=rows,symbols=symbols,folder=model['folder'],
+                files=files)
 
 
 def training_lines(page,known=None):

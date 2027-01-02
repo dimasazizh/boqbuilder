@@ -11,7 +11,14 @@ import numpy as np
 if sys.platform == 'win32':
     # Resolve native dependencies beside the pinned wheel, including in the
     # frozen worker. Retain the directory handle for deferred provider loads.
-    root = Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(sys.prefix)/'Lib/site-packages'
+    if getattr(sys,'frozen',False):
+        root = model_folder().parent
+        if 'BOQ_OCR_HOME' in os.environ:
+            # Only the isolated OCR worker imports optional Python and native modules.
+            sys.path.insert(0,str(root))
+            sys.dont_write_bytecode = True
+    else:
+        root = Path(sys.prefix)/'Lib/site-packages'
     _dll_directory = os.add_dll_directory(str(root/'onnxruntime/capi'))
 
 import onnxruntime as ort

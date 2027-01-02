@@ -15,22 +15,38 @@ def schema(doc,marks):
               for trade,pattern in [('Duct',DUCT),('Pipe',PIPE)] if pattern.fullmatch(subject)}
     if not trades:
         return
-    if len(trades)>1:
-        raise ValueError('The duct and pipe sheets use incompatible Revu columns. Export separately.')
-    trade = trades.pop()
     key = 'BSIAnnotColumns'
     kind,ref = doc.xref_get_key(doc.pdf_catalog(),key)
+    def template(trade):
+        return (Path(__file__).parent/'templates'/f'{trade}.columns').read_text(encoding='utf8')
     if kind=='null':
-        definition = (Path(__file__).parent/'templates'/f'{trade}.columns').read_text(encoding='utf8')
+        definition = template('Duct' if 'Duct' in trades else 'Pipe')
         columns = doc.get_new_xref()
         doc.update_object(columns,definition)
         ref = f'{columns} 0 R'
         put(doc,doc.pdf_catalog(),BSIAnnotColumns=ref)
     obj = doc.xref_object(int(ref.split()[0])) if ref.endswith(' R') else ref
     names = re.findall(r'/Name\s*\(([^)]*)',obj)
-    if (trade=='Duct' and names[5:8]!=['D1','D2','Duct Area'] or
-        trade=='Pipe' and names[3:5]!=['System','Diameter']):
-        raise ValueError(f'Column definitions do not match the {trade} sample.')
+    required = {'Duct':['D1','D2','Duct Area'],'Pipe':['System','Diameter']}
+    # A multipage PDF shares one schema. Append missing trade columns without
+    # changing any existing annotation's column indices.
+    for trade in sorted(trades):
+        fields = required[trade]
+        if all(name in names for name in fields):
+            continue
+        if (not any(all(n in names for n in group) for group in required.values())
+                or any(name in names for name in fields) or not obj.strip().endswith(']')):
+            raise ValueError(f'Column definitions do not match the {trade} sample.')
+        order = max(map(int,re.findall(r'/DisplayOrder\s+(-?\d+)',obj)),default=-1)
+        definitions = re.findall(r'<<.*?>>',template(trade),re.S)
+        for name in fields:
+            definition = next(d for d in definitions if f'/Name ({name})' in d)
+            order+=1
+            definition = re.sub(r'/DisplayOrder\s+-?\d+',f'/DisplayOrder {order}',definition)
+            obj = obj.rstrip()[:-1]+definition+' ]'
+            names.append(name)
+        put(doc,doc.pdf_catalog(),BSIAnnotColumns=obj)
+    return names
 
 
 def grid_scale(page, paths):
@@ -133,7 +149,7 @@ def calibrate(page,scale,precision=2):
 
 def write_marks(page,marks,scale,templates,methods=None,precision=2,labels=None,properties=None):
     doc = page.parent
-    schema(doc,marks)
+    names = schema(doc,marks)
     ref = calibrate(page,scale,precision) if scale else None
     groups = defaultdict(list)
     for subject,line,coords in marks:
@@ -164,6 +180,10 @@ def write_marks(page,marks,scale,templates,methods=None,precision=2,labels=None,
         derived = fields(subject,value) if line else None
         if derived:
             label,values = derived
+            if names:
+                keys = ['D1','D2','Duct Area'] if len(values)>5 else ['System','Diameter']
+                values_by_name = dict(zip(keys,values[5:8] if len(values)>5 else values[3:5]))
+                values = [values_by_name.get(name,'') for name in names]
             columns = '['+''.join(pdf.get_pdf_str(v) for v in values)+']'
         label = (labels or {}).get((subject,line,coords),label)
         info = (properties or {}).get((subject,line,coords),{})

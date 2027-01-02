@@ -15,6 +15,31 @@ import mep
 
 
 class MepTests(unittest.TestCase):
+    def test_model_file_selection_does_not_modify_source_or_active_model(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,BOQ_MODEL_HOME=tmp), \
+                patch('mep.subprocess.run',side_effect=OSError('No device')):
+            home = Path(tmp)
+            folder = home/'sheets'
+            folder.mkdir()
+            with pdf.open() as doc:
+                page = doc.new_page()
+                page.draw_line((10,50),(200,50))
+                annot = page.add_polyline_annot([(10,50),(200,50)])
+                annot.set_info(subject='Oxygen')
+                annot.update()
+                doc.save(folder/'included.pdf')
+            excluded = folder/'excluded.pdf'
+            excluded.write_bytes(b'Not a PDF')
+            run = home/('a'*32)
+            run.mkdir()
+            (run/'input.json').write_text(json.dumps(dict(files=['included.pdf'])))
+            mep.run_training(folder,run)
+            self.assertEqual(mep.library(run.name)['files'],['included.pdf'])
+            self.assertFalse((home/'active.txt').exists())
+            self.assertEqual(excluded.read_bytes(),b'Not a PDF')
+            with self.assertRaises(ValueError):
+                mep.read_model('../other')
+
     def test_image_worker_unavailable_retries_on_cpu(self):
         notices = []
         images = mep.Images(notices.append)
@@ -109,6 +134,19 @@ class MepTests(unittest.TestCase):
             mep.run_training(source,home/('c'*32))
             other = json.loads((home/('c'*32)/'model'/'mep.json').read_text())
             self.assertEqual(len(other['feedback']),1)
+            # Removing one input retains reviews linked to a different source.
+            previous = home/run/'model'/'mep.json'
+            model = json.loads(previous.read_text())
+            review = next(iter(model['feedback'].values()))
+            model['files'] = ['clinic.pdf','removed.pdf']
+            model['feedback']['removed'] = dict(review,review_source=str(source/'removed.pdf'))
+            previous.write_text(json.dumps(model))
+            revised = home/('d'*32)
+            revised.mkdir()
+            (revised/'input.json').write_text(json.dumps(dict(previous=run,files=['clinic.pdf'])))
+            mep.run_training(source,revised)
+            self.assertEqual(len(mep.read_model(revised.name)['feedback']),1)
+            self.assertNotIn('removed',mep.read_model(revised.name)['feedback'])
 
     def test_cpu_fallback(self):
         with tempfile.TemporaryDirectory() as tmp, patch('mep.subprocess.run',side_effect=OSError()):

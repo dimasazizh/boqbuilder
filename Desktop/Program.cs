@@ -17,7 +17,7 @@ public class App : Application
         catch (Exception error)
         {
             Console.Error.WriteLine(error);
-            var folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"BOQBuilder");
+            var folder=DataFolders.Current.Settings;
             Directory.CreateDirectory(folder);
             File.WriteAllText(Path.Combine(folder,"desktop-error.log"),$"{DateTimeOffset.Now:O}\n{error}");
             throw;

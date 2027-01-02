@@ -23,9 +23,20 @@ sealed partial class Studio : Window
     readonly CheckBox ocr = Check("OCR"), full = Check("Full OCR"), labels = Check("Labels"), leaders = Check("Leaders");
     readonly StackPanel thumbs = new(), bookmarks = new();
     readonly ScrollViewer thumbScroll = new();
-    readonly TabControl sidebar = new(){TabStripPlacement=Dock.Left};
-    readonly ComboBox scope=new(){ItemsSource=new[]{"Current page","Entire document"},SelectedIndex=0,Width=168};
-    bool AllPages=>scope.SelectedIndex==1;
+    readonly DockPanel sidebar=new();
+    readonly ContentControl sideBody=new(){HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
+    readonly List<(Button Button,Control Body)> sideTabs=new();
+    int sideIndex;
+    void OpenSide(int index)
+    {
+        if(!sideBody.IsVisible) ToggleSide();
+        sideIndex=index;
+        sideBody.Content=sideTabs[index].Body;
+        foreach(var tab in sideTabs)
+            tab.Button.Background=tab.Body==sideBody.Content ? Brush.Parse("#555097da") : Brushes.Transparent;
+        QueueThumbs();
+    }
+    bool AllPages {get;set;}
     readonly TextBlock dimensions=Text(""), searchInfo=Text(""),measureInfo=Text("");
     readonly TextBox markLabel=Field("",160);
     readonly WrapPanel matching=new();
@@ -37,7 +48,7 @@ sealed partial class Studio : Window
     readonly DispatcherTimer thumbTimer = new() { Interval=TimeSpan.FromMilliseconds(130) };
     Document? doc;
     Sheet? sheet;
-    int page, review, hit, generation;
+    int page, hit, generation;
     string file="", query="";
     Search? search;
     bool busy, closing, loadingThumbs, dark;
@@ -66,6 +77,8 @@ sealed partial class Studio : Window
             else Tell($"Paper length   {delta.Length*25.4/72:0.###} mm");
         };
         view.Drawn = (mode,c) => Run(()=>Draw(mode,c));
+        view.CanEdit=()=>!busy;
+        view.Edited=()=>Update();
         view.Remove = i => { if (!busy) { State.Replace(State.Marks.Where((_,n)=>n!=i).ToArray()); Update(); } };
         engine.Progress = Tell;
         engine.Fallback = RecordFallback;
@@ -87,9 +100,11 @@ sealed partial class Studio : Window
             ToolButton("Open PDF","M2 18V4H9L11 7H20V18Z M2 10H20",()=>Run(Open)),
             ToolButton("Print original PDF","M6 8V2H16V8 M6 16H2V8H20V16H16 M6 13H16V20H6Z M16 10H18",()=>Run(Print)),
             Divider(),
-            scope,Divider(),RedButton("Training folder…",()=>Run(PickTrainingFolder)),
-            RedButton("Train model",()=>Run(TrainModel)),RedButton("Model library",()=>Run(ShowLibrary)),Divider(),
-            annotations,Text("Theme"),themeChoice);
+            Btn("Tracing Model Manager",()=>Run(ManageModels)),Btn("Options",()=>Run(ShowOptions)));
+        if(OcrPackage.Current is { } package)
+        {
+            SetOcrAvailability(package.Installed);
+        }
         var properties=new Grid {ColumnDefinitions=new ColumnDefinitions("62,*"),RowDefinitions=new RowDefinitions("Auto,Auto")};
         void Property(int row,string name,TextBox field)
         {
@@ -107,11 +122,16 @@ sealed partial class Studio : Window
         Property(1,"Label",markLabel);
         var auto=Btn("AUTO TRACE",()=>Run(()=>TracePage("auto")));
         auto.Background=Brush.Parse("#006da8"); auto.Foreground=Brushes.White; auto.FontWeight=FontWeight.Bold;
+        var export=Btn("Export",()=>Run(Export));
+        export.Background=Brush.Parse("#087644");
+        export.Foreground=Brushes.White;
+        export.FontWeight=FontWeight.Bold;
         var drawing=Row(
             Mode(Tool.Pan,"Pan","M6 12V5Q8 3 9 5V11V3Q11 1 12 3V11V5Q14 3 15 5V12V8Q17 6 18 8V15L15 20H8L2 12Q2 9 6 12Z"),
-            Btn("Undo",Undo),Btn("Redo",Redo),Btn("Export PDF + CSV",()=>Run(Export)),auto,
+            Mode(Tool.Select,"Select and edit markups","M4 2L19 13L12 13L16 20L13 21L9 14L4 19Z"),
+            Btn("Undo",Undo),Btn("Redo",Redo),auto,export,
             Btn("Review unresolved",()=>Run(Review)),Divider(),ocr,full,
-            Btn("Detect text",()=>Run(()=>TracePage("labels"))),Btn("Cancel",()=>engine.Cancel=true),labels,leaders);
+            Btn("Detect text",()=>Run(()=>TracePage("labels"))),Btn("Cancel",()=>engine.Cancel=true),Divider(),annotations,labels,leaders);
         var modes=Row(
             Mode(Tool.Symbols,"Find symbols","M2 7V2H7 M15 2H20V7 M2 15V20H7 M15 20H20V15 M15 11A4 4 0 1 1 7 11A4 4 0 1 1 15 11"),
             Mode(Tool.Count,"Count","M11 2L20 19H2Z M8 13H14 M11 10V16"),
@@ -120,7 +140,6 @@ sealed partial class Studio : Window
         matching.Children.Add(Text("Match %   "));
         matching.Children.Add(score);
         markLabel.Watermark="Optional label";
-        scope.SelectionChanged+=(_,_)=>{SetScale(null);search=null;searchInfo.Text="";results.ItemsSource=null;};
         header.Child = new StackPanel { Children={top,drawing} };
         header.Padding=new Thickness(7,3);
         status.FontSize=12;
@@ -152,14 +171,26 @@ sealed partial class Studio : Window
         thumbScroll.Content=thumbs;
         thumbScroll.ScrollChanged += (_,_)=>QueueThumbs();
         thumbTimer.Tick += async (_,_)=>{ thumbTimer.Stop(); await LoadThumbs(); };
+        var rail=new StackPanel {Spacing=3,Margin=new Thickness(1,4)};
+        var strip=new Border {Width=34,BorderThickness=new Thickness(0,0,1,0),BorderBrush=Brushes.Gray,Child=rail};
+        DockPanel.SetDock(strip,Dock.Left);
+        sidebar.Children.Add(strip);
+        sidebar.Children.Add(sideBody);
         void Tab(string title,string path,Control content)
         {
             var icon=new ShapePath {Data=Geometry.Parse(path),Width=13.2,Height=13.2,Stretch=Stretch.Uniform,StrokeThickness=1.2};
             icons.Add(icon);
-            var tab=new TabItem {Header=icon,Content=content,Padding=new Thickness(4.8,4),MinHeight=0,MinWidth=0};
+            int index=sideTabs.Count;
+            var tab=Btn("",()=>OpenSide(index));
+            tab.Content=icon;
+            tab.Width=30;
+            tab.Height=26;
+            tab.Padding=new Thickness(0);
+            tab.VerticalContentAlignment=VerticalAlignment.Center;
             ToolTip.SetTip(tab,title);
             Avalonia.Automation.AutomationProperties.SetName(tab,title);
-            sidebar.Items.Add(tab);
+            sideTabs.Add((tab,content));
+            rail.Children.Add(tab);
         }
         ScrollViewer Section(string title,params Control[] controls)
         {
@@ -170,9 +201,9 @@ sealed partial class Studio : Window
             foreach(var control in controls) stack.Children.Add(control);
             return new ScrollViewer {Content=stack};
         }
-        Tab("Thumbnails","M2 2H9V9H2Z M13 2H20V9H13Z M2 13H9V20H2Z M13 13H20V20H13Z",thumbScroll);
+        Tab("Thumbnails","M2 2H9V9H2Z M13 2H20V9H13Z M2 13H9V20H2Z M13 13H20V20H13Z",ThumbnailPanel());
         Tab("Bookmarks","M5 2H17V20L11 15L5 20Z",Section("Bookmarks",bookmarks));
-        Tab("Layers","M1 7L11 2L21 7L11 12Z M1 11L11 16L21 11 M1 15L11 20L21 15",Section("CAD layers",layer,
+        Tab("Layers","M1 7L11 2L21 7L11 12Z M1 11L11 16L21 11 M1 15L11 20L21 15",Section("CAD layers",Text("Active tracing model"),ModelPicker(),layer,
             Btn("Trace lines",()=>Run(()=>TracePage("lines"))),Btn("Pair edges",()=>Run(()=>TracePage("pair"))),
             Btn("Pipe network",()=>Run(()=>TracePage("network")))));
         Tab("Measurements","M1 6H21V16H1Z M5 6V12 M9 6V10 M13 6V12 M17 6V10",
@@ -182,15 +213,15 @@ sealed partial class Studio : Window
             Section("Set scale",scaleText,scaleEditor));
         Tab("Find in PDF","M16 9A7 7 0 1 1 2 9A7 7 0 1 1 16 9 M14 14L20 20",
             Section("Find in PDF",find,Row(Btn("Find next",()=>Run(Find)),Btn("Find all",()=>Run(FindAll))),
-                searchMarks,searchInfo,results));
+                searchMarks,searchLabels,searchLeaders,searchInfo,results));
+        ConfigureResults();
         results.SelectionChanged+=(_,_)=>{
             if(results.SelectedItem is Found item) Run(async ()=>{
                 if(page!=item.Index) await Go(item.Index);
                 view.Reveal(item.Coords);
             });
         };
-        sidebar.SelectionChanged+=(_,_)=>QueueThumbs();
-        sidebar.SelectedIndex=0;
+        OpenSide(0);
         var start=new StackPanel { HorizontalAlignment=HorizontalAlignment.Center, VerticalAlignment=VerticalAlignment.Center,
             Spacing=12, Children={welcome,Btn("Open PDF…",()=>Run(Open))} };
         welcome.FontSize=22;
@@ -243,12 +274,19 @@ sealed partial class Studio : Window
         ToolTip.SetTip(labels,"Show detected system codes and sizes on the drawing");
         ToolTip.SetTip(leaders,"Show the detected lines connecting callouts to drawing objects");
         KeyDown+=(_,e)=>{
-            if (e.Key==Key.Escape) { Choose(Tool.Pan); view.Highlight=null; view.InvalidateVisual(); }
+            if (e.Key==Key.Escape)
+            {
+                e.Handled=true;
+                if(busy) { RequestStop(); return; }
+                if(view.ToolMode==Tool.Select) view.Deselect(); else Choose(Tool.Pan);
+                view.Highlight=null;
+                view.InvalidateVisual();
+            }
             if ((e.KeyModifiers & (KeyModifiers.Control|KeyModifiers.Meta))==0) return;
             switch(e.Key)
             {
                 case Key.O: Run(Open); break;
-                case Key.F: if(!sidebar.IsVisible) ToggleSide(); sidebar.SelectedIndex=5; find.Focus(); find.SelectAll(); break;
+                case Key.F: OpenSide(5); find.Focus(); find.SelectAll(); break;
                 case Key.P: Run(Print); break;
                 case Key.Z when e.Source is not TextBox: Traverse(e.KeyModifiers.HasFlag(KeyModifiers.Shift)); break;
                 case Key.Y when e.Source is not TextBox: Redo(); break;
@@ -277,10 +315,10 @@ sealed partial class Studio : Window
         foreach(var c in controls) { c.Margin=new Thickness(2,1); panel.Children.Add(c); }
         return panel;
     }
-    static Button Btn(string title,Action action)
+    static Button Btn(string title,Action? action=null)
     {
         var b=new Button {Content=title,HorizontalContentAlignment=HorizontalAlignment.Center,MinHeight=24,MinWidth=0,Padding=new Thickness(7,2)};
-        b.Click+=(_,_)=>action();
+        if(action!=null) b.Click+=(_,_)=>action();
         return b;
     }
     Button ToolButton(string title,string data,Action action)
@@ -315,9 +353,9 @@ sealed partial class Studio : Window
         measureInfo.Text=tool==Tool.Line ? "Polylength" : tool==Tool.Symbols ? "Find symbols" : tool.ToString();
         foreach(var (key,b) in tools)
             b.Background=key==tool ? Brush.Parse(dark ? "#11557a" : "#c4e6ff") : Brushes.Transparent;
-        view.Cursor=new Cursor(tool==Tool.Pan ? StandardCursorType.Hand : StandardCursorType.Cross);
+        view.Cursor=new Cursor(tool switch {Tool.Pan=>StandardCursorType.Hand,Tool.Select=>StandardCursorType.Arrow,_=>StandardCursorType.Cross});
         if (tool==Tool.Calibrate) Tell("Click two points or drag along a known length. Esc cancels.");
-        else Tell(tool switch { Tool.Pan=>"Drag to pan", Tool.Symbols=>"Drag around a symbol to find similar copies",
+        else Tell(tool switch { Tool.Pan=>"Drag to pan", Tool.Select=>"Drag to add · Ctrl-drag to subtract · Shift+left/right for points · Right-click to edit · Esc clears", Tool.Symbols=>"Drag around a symbol to find similar copies",
             Tool.Count=>"Click to add a count", _=>"Click to place vertices · Double-click to finish · Esc cancels" });
     }
 
@@ -346,7 +384,7 @@ sealed partial class Studio : Window
             (s.X==s.Y ? $"1:{s.X:0.####}" : $"X 1:{s.X:0.###}  Y 1:{s.Y:0.###}");
         dimensions.Text=$"{sheet.Width*2.54/72:F2} × {sheet.Height*2.54/72:F2} cm   ·   {scaleText.Text}";
         status.Text=$"Page {page+1} / {doc!.Count}     •     {lines} lines     {State.Marks.Count(m=>m.Area)} areas     {State.Marks.Count(m=>m.Count)} counts     •     "+
-            (State.Manual==null ? sheet.Evidence : "Manual scale") + "     •     Wheel zoom   /   Middle drag pan   /   Right-click edge to remove";
+            (State.Manual==null ? sheet.Evidence : "Manual scale") + "     •     Wheel zoom   /   Middle drag pan   /   Select tool + right-click to edit";
         view.InvalidateVisual();
     }
 }

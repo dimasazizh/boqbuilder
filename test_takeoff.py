@@ -1,10 +1,40 @@
 import tempfile
 import unittest
-from takeoff import pdf, symbols, centers, export, Path, csv, grid_scale
+from takeoff import pdf, symbols, centers, export, export_sheets, Path, csv, grid_scale
 from sizing import fields, assign, propagate, join_pipes, split_tees, pipe_routes, PIPE_LAYERS
 
 
 class TakeoffTests(unittest.TestCase):
+    def test_independent_formats_and_mixed_multipage_export(self):
+        with tempfile.TemporaryDirectory() as folder, pdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            def sheet(number,subject):
+                return (number,[(subject,True,(12,12,84,12))],(100,100),{},2,{}, {})
+            sheets = [sheet(0,'SAD : 350x250'),sheet(2,'CHWS/R 40')]
+            target = Path(folder)/'both.pdf'
+            report = target.with_suffix('.csv')
+            export_sheets(doc,sheets,target,None,True)
+            self.assertFalse(report.exists())
+            with pdf.open(target) as saved:
+                self.assertEqual(len(saved),3)
+                self.assertEqual([len(list(p.annots())) for p in saved],[1,0,1])
+                from revu import schema
+                columns = schema(saved,[s[1][0] for s in sheets])
+                self.assertIn('Diameter',columns)
+                self.assertIn('Duct Area',columns)
+            self.assertFalse(any(list(p.annots()) for p in doc))
+            export_sheets(doc,sheets,None,report,True)
+            with report.open(encoding='utf-8-sig') as stream:
+                rows = list(csv.reader(stream,delimiter=';'))
+                self.assertEqual([row[3] for row in rows[1:]],['1','3'])
+            single = Path(folder)/'p3.pdf'
+            export_sheets(doc,[sheets[1]],single,single.with_suffix('.csv'),False)
+            with pdf.open(single) as saved:
+                self.assertEqual(len(saved),1)
+                page = saved[0]
+                self.assertEqual(page.first_annot.info['subject'],'CHWS/R 40')
+
     def test_training_folder_and_activation(self):
         import learn
         from unittest.mock import patch

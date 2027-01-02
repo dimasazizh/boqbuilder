@@ -106,9 +106,35 @@ def centers(lines):
 
 
 def export(doc, index, marks, scale, target, methods=None, precision=2, labels=None, properties=None):
-    rows = []
-    if not scale and any(line or len(c)>4 for _,line,c in marks):
-        raise ValueError("No verified grid scale. Enter the page scale before exporting lengths.")
+    export_sheets(doc,[(index,marks,scale,methods,precision,labels,properties)],target,target.with_suffix('.csv'),False)
+
+
+def export_sheets(doc,sheets,pdf_path,csv_path,whole):
+    for _,marks,scale,*_ in sheets:
+        if not scale and any(line or len(c)>4 for _,line,c in marks):
+            raise ValueError("Enter the page scale before exporting lengths or areas.")
+    if pdf_path:
+        with pdf.open(stream=doc.tobytes(),filetype='pdf') as out:
+            if not whole:
+                out.select([sheets[0][0]])
+            for index,marks,scale,methods,precision,labels,properties in sheets:
+                if not marks:
+                    continue
+                page = out[index if whole else 0]
+                if not whole:
+                    out.xref_set_key(page.xref,'Annots','[]')
+                    page = out.reload_page(page)
+                write_marks(page,marks,scale,annotation_templates(doc,index),methods,precision,labels,properties)
+            out.save(pdf_path,garbage=3,deflate=True)
+    if csv_path:
+        with csv_path.open('x',encoding='utf-8-sig',newline='') as stream:
+            writer = csv.writer(stream,delimiter=';')
+            writer.writerow(["Subject","Measurement","Measurement Unit","Page Label","X1","Y1","X2","Y2","Vertices",
+                             "Label","D1","D2","Duct Area","System","Diameter","Size source","Status","Color"])
+            write_rows(doc,sheets,writer)
+
+
+def annotation_templates(doc,index):
     templates = {}
     source = doc[index]
     for a in source.annots(types=[6,7]):
@@ -121,12 +147,14 @@ def export(doc, index, marks, scale, target, methods=None, precision=2, labels=N
             if key in templates and templates[key]!=entry:
                 entry = (key[0],'[]')
             templates[key] = entry
-    with pdf.open(stream=doc.tobytes(),filetype='pdf') as out:
-        out.select([index])
-        page = out[0]
-        out.xref_set_key(page.xref,'Annots','[]')
-        page = out.reload_page(page)
-        write_marks(page,marks,scale,templates,methods,precision,labels,properties)
+    return templates
+
+
+def write_rows(doc,sheets,writer):
+    from sizing import fields
+    for index,marks,scale,methods,_,labels,properties in sheets:
+        rows = []
+        page_label = doc[index].get_label() or index+1
         for label, line, coords in marks:
             if line:
                 points = list(zip(coords[::2],coords[1::2]))
@@ -137,13 +165,7 @@ def export(doc, index, marks, scale, target, methods=None, precision=2, labels=N
                 value,unit = round(measured_area(coords,scale),4),"m²"
             else:
                 value, unit = 1, "Count"
-            rows.append([label,value,unit,source.get_label() or index+1,*coords[:2],*coords[-2:],str(coords)])
-        out.save(target, garbage=3, deflate=True)
-    with target.with_suffix(".csv").open("x", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.writer(stream,delimiter=";")
-        from sizing import fields
-        writer.writerow(["Subject","Measurement","Measurement Unit","Page Label","X1","Y1","X2","Y2","Vertices",
-                         "Label","D1","D2","Duct Area","System","Diameter","Size source","Status","Color"])
+            rows.append([label,value,unit,page_label,*coords[:2],*coords[-2:],str(coords)])
         for mark,row in zip(marks,rows):
             data = fields(row[0],row[1]) if row[2]=='m' else None
             extra = ['']*6

@@ -3,6 +3,7 @@ param(
     [string]$Python,
     [switch]$IncludeProjectData,
     [switch]$NoOCR,
+    [string]$OcrBaseUrl = 'https://github.com/dimasazizh/boqbuilder/releases/download/ocr-win-x64',
     [ValidateSet('auto','nvidia','winml','amd','intel','cpu')]
     [string]$OcrDevice = 'auto'
 )
@@ -31,6 +32,10 @@ function Remove-BuildOutput([string]$Relative) {
     if (!(Test-Path -LiteralPath $path)) { return }
     $links = Get-ChildItem -LiteralPath $path -Force -Recurse -Attributes ReparsePoint
     if ($links) { throw "Refusing to clean linked output under $path" }
+    if (Get-ChildItem -LiteralPath $path -Force -Recurse -Directory -Filter BOQBuilderData |
+            Where-Object { Get-ChildItem -LiteralPath $_.FullName -Force -Recurse -File | Select-Object -First 1 }) {
+        throw "Keeping $path because it contains portable BOQBuilder data."
+    }
     Remove-Item -LiteralPath $path -Recurse -Force
 }
 
@@ -106,15 +111,73 @@ try {
     & $builder -m PyInstaller @options engine.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
     $dist = Get-BuildPath "$run\publish\boq-engine"
-    & $dotnet publish Desktop/BOQBuilder.csproj -c Release -r win-x64 --self-contained true --artifacts-path "$stage\dotnet" -o $dist
+    $cv = Get-BuildPath "$run\publish\boq-engine\_internal\cv2"
+    Get-ChildItem -LiteralPath $cv -File -Filter 'opencv_videoio_ffmpeg*.dll' | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force
+    }
+    $publishOptions = @()
+    $ocrBytes = 0
+    $ocrFiles = @()
+    if (!$NoOCR) {
+        if (![Uri]::IsWellFormedUriString($OcrBaseUrl,[UriKind]::Absolute) -or ([Uri]$OcrBaseUrl).Scheme -ne 'https') {
+            throw 'OcrBaseUrl must be an HTTPS directory URL.'
+        }
+        $payload = Get-BuildPath "$run\ocr"
+        [IO.Directory]::CreateDirectory($payload) | Out-Null
+        $internal = Get-BuildPath "$run\publish\boq-engine\_internal"
+        foreach ($dir in @(Get-ChildItem -LiteralPath $internal -Directory)) {
+            if ($dir.Name -match '^(ocr-models|onnxruntime|winrt|winui3|wasdk|(winrt|winui3|wasdk).*\.dist-info)$') {
+                $source = Get-BuildPath "$run\publish\boq-engine\_internal\$($dir.Name)"
+                [IO.Directory]::Move($source,(Join-Path $payload $dir.Name))
+            }
+        }
+        foreach ($name in 'ocr-models','onnxruntime','winrt','winui3') {
+            if (!(Test-Path -LiteralPath "$payload\$name" -PathType Container)) { throw "Missing OCR dependency: $name" }
+        }
+        $ocrFiles = @(Get-ChildItem -LiteralPath $payload -Recurse -File -Force | Sort-Object FullName)
+        $ocrBytes = ($ocrFiles | Measure-Object Length -Sum).Sum
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = Join-Path $stage 'ocr.zip'
+        # Stable entry order and timestamps allow unchanged packages to be reused.
+        $zip = [IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in $ocrFiles) {
+                $name = $file.FullName.Substring($payload.Length+1).Replace('\','/')
+                $entry = $zip.CreateEntry($name,[IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
+                $inputFile = [IO.File]::OpenRead($file.FullName)
+                try {
+                    $stream = $entry.Open()
+                    try { $inputFile.CopyTo($stream) } finally { $stream.Dispose() }
+                } finally { $inputFile.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+        $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        $asset = "boq-ocr-win-x64-$digest.zip"
+        $manifest = Join-Path $stage 'ocr.json'
+        @{
+            Url = $OcrBaseUrl.TrimEnd('/') + '/' + $asset
+            Sha256 = $digest
+            Bytes = (Get-Item -LiteralPath $archive).Length
+            InstalledBytes = $ocrBytes
+        } | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding UTF8
+        $publishOptions += "-p:OcrManifestPath=$manifest"
+    }
+    & $dotnet publish Desktop/BOQBuilder.csproj -c Release -r win-x64 --self-contained true --artifacts-path "$stage\dotnet" -o $dist @publishOptions
     if ($LASTEXITCODE -ne 0) { throw 'Avalonia publish failed.' }
     Set-Content -LiteralPath (Join-Path $dist 'device.txt') -Value $OcrDevice -Encoding ascii
     $files = @(Get-ChildItem -LiteralPath $dist -Recurse -File -Force)
+    $leakedOcr = $files | Where-Object { $_.Name -match '^(onnxruntime.*\.(dll|pyd)|DirectML\.dll|.*\.onnx)$' }
+    if ($leakedOcr) { throw "Unexpected OCR files in the base app: $($leakedOcr.FullName -join ', ')" }
     $bytes = ($files | Measure-Object -Property Length -Sum).Sum
     Write-Host ('Distribution size {0:N2} MB ({1:N0} bytes)' -f ($bytes / 1000000), $bytes)
+    Write-Host ('Optional OCR unpacked: {0:N0} bytes' -f $ocrBytes)
+    $bytes += $ocrBytes
+    Write-Host ('Fully installed: {0:N0} bytes' -f $bytes)
     if ($bytes -ge 1000000000) { throw 'Distribution exceeds the strict sub-1 GB limit. Do not distribute it.' }
     if ($bytes -ge 600000000) { Write-Warning 'Distribution is above the 600 MB target.' }
-    $blocked = $files | Where-Object { $_.Name -match '(?i)\.pdf$|^(libpaddle|paddle|cudart|cudnn|cublas|cufft|nvrtc|nvinfer|onnxruntime_providers_cuda).*\.(dll|pyd)$' }
+    $blocked = ($files + $ocrFiles) | Where-Object { $_.Name -match '(?i)\.pdf$|^(opencv_videoio_ffmpeg|libpaddle|paddle|cudart|cudnn|cublas|cufft|nvrtc|nvinfer|onnxruntime_providers_cuda).*\.(dll|pyd)$' }
     if ($blocked) { throw "Disallowed files in distribution: $($blocked.FullName -join ', ')" }
     foreach ($exe in 'boq-engine.exe','BOQBuilder.exe') {
         if (!(Test-Path -LiteralPath "$dist\$exe" -PathType Leaf)) { throw "Missing $exe" }
@@ -122,8 +185,22 @@ try {
     # Swap the complete folder so a public build cannot inherit private model files.
     $final = Get-BuildPath 'dist\BOQBuilder'
     [IO.Directory]::CreateDirectory((Split-Path $final -Parent)) | Out-Null
+    if (!$NoOCR) {
+        $packages = Get-BuildPath 'dist\packages'
+        [IO.Directory]::CreateDirectory($packages) | Out-Null
+        $package = Get-BuildPath "dist\packages\$asset"
+        [IO.File]::Copy($archive,$package,$true)
+        Write-Host "Publish $package to $OcrBaseUrl or install the ZIP offline."
+    }
     $previous = Get-BuildPath "$run\previous"
     if (Test-Path -LiteralPath $final) {
+        $portableData = Get-BuildPath 'dist\BOQBuilder\BOQBuilderData'
+        if ((Test-Path -LiteralPath $portableData) -and
+            (Get-ChildItem -LiteralPath $portableData -Recurse -Force -ErrorAction Stop |
+                Where-Object { -not $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                Select-Object -First 1)) {
+            throw 'Portable data found. Move BOQBuilderData outside dist before replacing the app.'
+        }
         if (!(Test-Path -LiteralPath "$final\BOQBuilder.exe") -and (Get-ChildItem -LiteralPath $final -Force)) {
             throw "Unrecognized output folder: $final"
         }

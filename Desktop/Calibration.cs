@@ -9,7 +9,25 @@ namespace BOQBuilder;
 
 sealed partial class Studio
 {
-    Window Dialog(string title, Control body)
+    bool askingEscape;
+    async Task<bool> ConfirmEscape(Window owner,string prompt)
+    {
+        if(askingEscape) return false;
+        askingEscape=true;
+        try
+        {
+            var content=new StackPanel {Spacing=12,Children={Text(prompt)}};
+            var confirm=Dialog("Confirm",content,false);
+            content.Children.Add(Row(Btn("Keep open",()=>confirm.Close(false)),Btn("Confirm",()=>confirm.Close(true))));
+            return await confirm.ShowDialog<bool>(owner);
+        }
+        finally { askingEscape=false; }
+    }
+    async void RequestStop()
+    {
+        if(await ConfirmEscape(this,"Stop the current operation?") && busy) engine.Cancel=true;
+    }
+    Window Dialog(string title, Control body,bool askEscape=true)
     {
         var window=new Window
         {
@@ -18,6 +36,13 @@ sealed partial class Studio
             ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner
         };
         window.Content=new Border {Padding=new Thickness(22),Child=body};
+        window.KeyDown+=async (_,e)=>{
+            if(e.Key!=Key.Escape || e.Handled) return;
+            e.Handled=true;
+            if(!askEscape) { window.Close(false); return; }
+            if(await ConfirmEscape(window,"Close this window or stop its current operation?") && window.IsVisible)
+                window.Close();
+        };
         return window;
     }
 
@@ -88,15 +113,25 @@ sealed partial class Studio
         var yPaperUnit=Unit(1);
         var yReal=Field(((current?.Y ?? 100)/100).ToString("G12"),125);
         var yUnit=Unit(2);
-        static StackPanel LengthGroup(TextBox amount,ComboBox unit)=>new()
+        static StackPanel LengthGroup(string prefix,TextBox amount,ComboBox unit)
         {
-            Orientation=Orientation.Horizontal,Spacing=4,Children={amount,unit}
-        };
-        var yRow=Row(Text("Y"),LengthGroup(yPaper,yPaperUnit),Text("="),LengthGroup(yReal,yUnit));
+            amount.Width=108;
+            amount.Height=unit.Height=32;
+            var axis=Text(prefix);
+            axis.Width=17;
+            return new StackPanel {Orientation=Orientation.Horizontal,Spacing=4,Children={axis,amount,unit}};
+        }
+        var xGroup=LengthGroup("X:",paper,paperUnit);
+        var xRow=Row(xGroup,LengthGroup("=",real,realUnit));
+        var yRow=Row(LengthGroup("Y:",yPaper,yPaperUnit),LengthGroup("=",yReal,yUnit));
         separate.IsChecked=measured==null && current!=null && current.X!=current.Y;
-        yRow.IsVisible=separate.IsChecked==true;
-        separate.IsCheckedChanged+=(_,_)=>yRow.IsVisible=separate.IsChecked==true;
-        var xRow=Row(LengthGroup(paper,paperUnit),Text("="),LengthGroup(real,realUnit));
+        void Axes()
+        {
+            yRow.IsVisible=separate.IsChecked==true;
+            xGroup.Children[0].Opacity=yRow.IsVisible ? 1 : 0;
+        }
+        separate.IsCheckedChanged+=(_,_)=>Axes();
+        Axes();
         void Sync()
         {
             bool editing=custom.IsChecked==true;
@@ -178,6 +213,6 @@ sealed partial class Studio
         var actions=Row(Btn("Auto Scale",()=>Guard(()=>Apply(true))));
         actions.HorizontalAlignment=HorizontalAlignment.Right;
         body.Children.Add(actions);
-        if(measured!=null) sidebar.SelectedIndex=4;
+        if(measured!=null) OpenSide(4);
     }
 }

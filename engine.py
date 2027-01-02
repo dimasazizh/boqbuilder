@@ -1,6 +1,7 @@
 """Private JSON-lines worker for the desktop app. Keep all MuPDF access serial."""
 import base64
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -9,16 +10,16 @@ from annotations import collect
 from drawing_ocr import ocr_available, scan
 from legend import route_color, route_status
 from sizing import assign, pipe_routes, PIPE_LAYERS, CODES, PIPE
-from takeoff import pdf, layers, grid_scale, symbol_template, symbols, centers, export
+from takeoff import pdf, layers, grid_scale, symbol_template, symbols, centers, export_sheets
 
 
 def send(**message):
     print('BOQ:' + json.dumps(message, allow_nan=False, separators=(',', ':')), flush=True)
 
 
-def recognize(page, paths, full):
+def recognize(page, paths, full, use_gpu=True):
     job = scan(page, paths, full, on_provider=lambda name: send(provider=name),
-               on_failure=lambda reason: send(fallback=reason))
+               on_failure=lambda reason: send(fallback=reason),use_gpu=use_gpu)
     try:
         while True:
             progress = next(job)
@@ -82,9 +83,32 @@ class Engine:
 
     def request(self, q):
         op = q['op']
+        if op == 'ocr_status':
+            return ocr_available()
+        if op == 'model_home':
+            os.environ['BOQ_MODEL_HOME'] = q['folder']
+            os.environ['BOQ_OCR_CACHE'] = q['cache']
+            if q.get('ocrHome'):
+                os.environ['BOQ_OCR_HOME'] = q['ocrHome']
+            return True
         if op == 'library':
             import mep
-            return mep.library()
+            return mep.library(q.get('modelId'))
+        if op == 'export':
+            sheets = []
+            for item in q['pages']:
+                scale = item['scale']
+                if scale and not all(0 < v < 100000 for v in scale):
+                    raise ValueError('Invalid scale')
+                props = {(m['subject'],m['line'],tuple(m['coords'])):m for m in item['marks']}
+                labels = {k:m['label'] for k,m in props.items() if m.get('label')}
+                methods = {k:m.get('method','') for k,m in props.items()}
+                sheets.append((item['page'],list(props),scale,methods,item['precision'],labels,props))
+            targets = [Path(q[key]) if q.get(key) else None for key in ('pdfPath','csvPath')]
+            if any(path and path.exists() for path in targets):
+                raise ValueError('Choose a new output name.')
+            export_sheets(self.doc,sheets,*targets,q['whole'])
+            return True
         if op == 'boq':
             import mep
             return mep.boq(q['target'],q['pages'],q['compare'])
@@ -101,12 +125,15 @@ class Engine:
             if self.doc is not None:
                 self.doc.close()
             self.doc, self.index = doc, None
-            return dict(count=len(doc), bookmarks=bookmarks, ocr=ocr_available())
+            model_dir = Path(__file__).resolve().parent/'outputs/model'
+            legacy = any((model_dir/name).is_file() for name in ('Duct.json','Pipe.json'))
+            return dict(count=len(doc), bookmarks=bookmarks, ocr=ocr_available(), legacy=legacy)
 
         index = q['page']
         page = self.doc[index]
         if op == 'thumb':
-            return png(page, min(156/page.rect.width,110/page.rect.height))
+            factor = max(.5,min(3,q.get('factor',1)))
+            return png(page, factor*min(156/page.rect.width,110/page.rect.height))
         if op == 'find':
             for offset in range(len(self.doc) if q.get("all",True) else 1):
                 n = (index+offset) % len(self.doc)
@@ -143,19 +170,6 @@ class Engine:
                 ratio, evidence = self.grid or (0, 'No confirmed grid')
                 return dict(width=page.rect.width, height=page.rect.height, angle=rotation,
                             ratio=ratio, evidence=evidence, layers=sorted(self.lines), segments=self.segments)
-            if op == 'export':
-                target = Path(q['target']).with_suffix('.pdf')
-                if target.exists() or target.with_suffix('.csv').exists():
-                    raise ValueError('Choose a new name for both PDF and CSV.')
-                methods = {(m['subject'],m['line'],tuple(m['coords'])):m['method'] for m in q['marks']}
-                scale = q['scale']
-                if scale and not all(0 < v < 100000 for v in scale):
-                    raise ValueError('Invalid scale')
-                labels = {(m['subject'],m['line'],tuple(m['coords'])):m['label']
-                          for m in q['marks'] if m.get('label')}
-                properties = {(m['subject'],m['line'],tuple(m['coords'])):m for m in q['marks']}
-                export(self.doc,index,list(methods),scale,target,methods,q['precision'],labels,properties)
-                return str(target)
             if op == 'symbols':
                 return [mark(q['subject'],False,box) for box in symbols(page,None,q['threshold'],self.reference)]
             if op == 'trace':
@@ -183,7 +197,7 @@ class Engine:
                 return dict(marks=[mark(trade,True,c) for c in items], labels=None)
         if mode == 'auto':
             import mep
-            model = mep.read_model()
+            model = None if q.get('modelId')=='legacy' else mep.read_model(q.get('modelId'))
             if model:
                 send(provider='MEP · PDF and CAD · CPU')
                 items = []
@@ -200,22 +214,25 @@ class Engine:
                         send(fallback='AUTO TRACE · '+label)
                         label = label.split('CPU fallback')[0]+'CPU fallback'
                     send(provider='MEP · '+label)
-                images = Images(report)
+                images = Images(report) if q.get('useGpu',True) else None
+                if images is None:
+                    send(provider='MEP · CPU · GPU acceleration disabled')
                 try:
                     for name,line,coords,method,source in mep.trace(page,lines,model,selected,notify,images):
                         item = mark(name,line,coords,method)
                         item.update(layer=source,status='unresolved')
                         items.append(item)
                 finally:
-                    images.close()
+                    if images:
+                        images.close()
                 return dict(marks=items,labels=None)
             import learn
-            learn.MODEL = learn.active_model()
+            learn.MODEL = learn.ROOT/'outputs/model' if q.get('modelId')=='legacy' else learn.active_model()
             if trade not in ('Duct','Pipe'):
                 raise ValueError('Choose Duct or Pipe for AUTO TRACE.')
             if not (learn.MODEL/f'{trade}.json').exists():
                 raise ValueError('Choose a training folder and run Train model before AUTO TRACE.')
-        boxes = recognize(page,self.paths,q['full']) if q['ocr'] else []
+        boxes = recognize(page,self.paths,q['full'],q.get('useGpu',True)) if q['ocr'] else []
         labels = list(collect(self.paths,boxes))
         routes = []
         if mode == 'auto':
@@ -252,6 +269,10 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['--fit-gpu']:
         from gpu_fit import fit
         fit(sys.argv[2])
+    elif sys.argv[1:2] == ['--check-ocr']:
+        from winml_ocr import model
+        with model('cpu'):
+            pass
     elif sys.argv[1:2] == ['--ocr-worker']:
         from ocr_worker import main
         main(*sys.argv[2:])

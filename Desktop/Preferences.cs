@@ -13,8 +13,7 @@ sealed partial class Studio
         string Sort,bool Descending,bool Grouped,double SideWidth,double ListHeight,
         bool Sidebar,bool Markups,int Tab,string Theme);
 
-    static readonly string settingsFile=Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"BOQBuilder","view.json");
+    static string settingsFile=>Path.Combine(DataFolders.Current.Settings,"view.json");
     readonly ComboBox themeChoice=new(){ItemsSource=new[]{"System","Light","Dark"},Width=115,SelectedIndex=0};
 
     Preferences? ReadPreferences()
@@ -50,7 +49,7 @@ sealed partial class Studio
     {
         workspace.ColumnDefinitions[0].Width=new GridLength(Math.Clamp(p.SideWidth,275,5000));
         workspace.RowDefinitions[2].Height=new GridLength(Math.Clamp(p.ListHeight,112,5000));
-        sidebar.SelectedIndex=Math.Clamp(p.Tab,0,sidebar.Items.Count-1);
+        OpenSide(Math.Clamp(p.Tab,0,sideTabs.Count-1));
         if(!p.Sidebar) ToggleSide();
         if(!p.Markups) ToggleList();
     }
@@ -59,9 +58,9 @@ sealed partial class Studio
     {
         var p=new Preferences(order.Select(i=>columns[i]).ToArray(),hidden.Select(i=>columns[i]).ToArray(),
             order.ToDictionary(i=>columns[i],i=>widths[i]),columns[sortColumn],descending,grouped.IsChecked==true,
-            sidebar.IsVisible ? workspace.ColumnDefinitions[0].Width.Value : sideWidth.Value,
+            sideBody.IsVisible ? workspace.ColumnDefinitions[0].Width.Value : sideWidth.Value,
             panel.IsVisible ? workspace.RowDefinitions[2].Height.Value : listHeight.Value,
-            sidebar.IsVisible,panel.IsVisible,sidebar.SelectedIndex,themeChoice.SelectedItem as string ?? "System");
+            sideBody.IsVisible,panel.IsVisible,sideIndex,themeChoice.SelectedItem as string ?? "System");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(settingsFile)!);

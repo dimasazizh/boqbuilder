@@ -8,9 +8,9 @@ using System.Globalization;
 
 namespace BOQBuilder;
 
-enum Tool { Pan, Symbols, Count, Area, Line, Calibrate }
+enum Tool { Pan, Select, Symbols, Count, Area, Line, Calibrate }
 
-sealed class DrawingView : Control
+sealed partial class DrawingView : Control
 {
     readonly Engine engine;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(105) };
@@ -26,6 +26,7 @@ sealed class DrawingView : Control
     readonly Dictionary<int,List<int>> bands=new();
     readonly List<int> longEdges=new();
     bool dragging, panning, rendering, fit = true, widthOnly;
+    IPointer? capturedPointer;
     Bitmap? tile, preview;
     Rect tileBounds;
     public Tool ToolMode;
@@ -241,12 +242,17 @@ sealed class DrawingView : Control
     int Hit(Point p)
     {
         for (int i=state.Marks.Length-1;i>=0;i--)
+        {
+            bool inside=false;
             foreach (var (a,b) in Edges(state.Marks[i]))
             {
                 Vector v=b-a, u=p-a;
                 double t=Math.Clamp((u.X*v.X+u.Y*v.Y)/Math.Max(.001,v.X*v.X+v.Y*v.Y),0,1);
                 if ((u-v*t).Length <= 5) return i;
+                if((a.Y>p.Y)!=(b.Y>p.Y) && p.X<a.X+(p.Y-a.Y)*v.X/v.Y) inside=!inside;
             }
+            if(ToolMode==Tool.Select && inside && !state.Marks[i].Line) return i;
+        }
         return -1;
     }
 
@@ -262,11 +268,14 @@ sealed class DrawingView : Control
         if (tile != null)
             dc.DrawImage(tile,new Rect(origin.X+tileBounds.X*zoom,origin.Y+tileBounds.Y*zoom,
                                        tileBounds.Width*zoom,tileBounds.Height*zoom));
-        foreach (var mark in state.Marks)
+        if(selectionState!=state.Marks) ResetSelection();
+        for(int index=0;index<state.Marks.Length;index++)
         {
+            var mark=previews.GetValueOrDefault(index,state.Marks[index]);
             if (!pens.TryGetValue(mark.Color,out var pen)) pens[mark.Color]=pen=new Pen(Brush.Parse(mark.Color),2.5);
             foreach (var (a,b) in Edges(mark)) dc.DrawLine(pen,a,b);
         }
+        DrawSelection(dc);
         if (Highlight != null)
             dc.DrawRectangle(Brush.Parse("#45ffcb00"),new Pen(Brushes.DarkOrange,2),Box(Highlight).Inflate(5));
         if (Labels || Leaders)
@@ -296,7 +305,7 @@ sealed class DrawingView : Control
             dc.DrawLine(pen,Project(vertices[^1]),cursor);
             if(ToolMode==Tool.Area) dc.DrawLine(pen,cursor,Project(vertices[0]));
         }
-        if ((dragging && !panning) || calibration != null)
+        if ((dragging && !panning && ToolMode!=Tool.Select) || calibration != null)
         {
             var pen=new Pen(Brushes.DodgerBlue,2);
             var a=calibration is Point start ? Screen(start.X,start.Y) : down;
@@ -307,6 +316,8 @@ sealed class DrawingView : Control
 
     public void CancelDrag()
     {
+        capturedPointer?.Capture(null);
+        ResetSelection();
         vertices.Clear();
         snapped=null;
         calibration=null;
@@ -319,7 +330,7 @@ sealed class DrawingView : Control
     Point Target(Point raw,KeyModifiers keys,Point? anchor)
     {
         snapped=null;
-        if (ToolMode is not (Tool.Line or Tool.Area or Tool.Calibrate)) return raw;
+        if (ToolMode is not (Tool.Line or Tool.Area or Tool.Calibrate or Tool.Select)) return raw;
         var p=Pdf(raw);
         bool locked=anchor.HasValue && keys.HasFlag(KeyModifiers.Shift);
         var start=anchor.GetValueOrDefault();
@@ -338,9 +349,8 @@ sealed class DrawingView : Control
             result=new Point(x,y);
             snapped=Screen(x,y);
         }
-        void Edge(int i)
+        void Segment(double x,double y,double r,double b)
         {
-            double x=s[i],y=s[i+1],r=s[i+2],b=s[i+3];
             if (p.X<Math.Min(x,r)-radius || p.X>Math.Max(x,r)+radius) return;
             double dx=r-x,dy=b-y;
             if (locked && (horizontal ? dy : dx)!=0)
@@ -358,6 +368,19 @@ sealed class DrawingView : Control
                 (r-p.X)*(r-p.X)+(b-p.Y)*(b-p.Y)>radius*radius)
                 TryPoint(x+u*dx,y+u*dy,1);
         }
+        void Edge(int i)=>Segment(s[i],s[i+1],s[i+2],s[i+3]);
+        if(ToolMode==Tool.Select)
+            for(int index=0;index<state.Marks.Length;index++)
+            {
+                if(chosen.Contains(index) && (moving==null || points.Any(h=>h.MarkIndex==index))) continue;
+                var mark=state.Marks[index];
+                if(!Box(mark.Coords).Inflate(8).Contains(raw)) continue;
+                foreach(var (a,b) in Edges(mark))
+                {
+                    var u=Pdf(a); var v=Pdf(b);
+                    Segment(u.X,u.Y,v.X,v.Y);
+                }
+            }
         for(int k=Band(p.Y-radius);k<=Band(p.Y+radius);k++)
             if (bands.TryGetValue(k,out var ids)) foreach(int i in ids) Edge(i);
         foreach(int i in longEdges) Edge(i);
@@ -373,6 +396,9 @@ sealed class DrawingView : Control
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
+        capturedPointer=null;
+        previews.Clear();
+        marquee=false;
         dragging=false;
         InvalidateVisual();
         base.OnPointerCaptureLost(e);
@@ -380,6 +406,7 @@ sealed class DrawingView : Control
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
+        if(dragging && ToolMode==Tool.Select) return;
         Zoom(Math.Pow(1.2,e.Delta.Y),e.GetPosition(this));
         e.Handled=true;
     }
@@ -390,11 +417,17 @@ sealed class DrawingView : Control
         Focus();
         var point=e.GetCurrentPoint(this);
         down=cursor=point.Position;
+        if(ToolMode==Tool.Select && !point.Properties.IsMiddleButtonPressed)
+        {
+            panning=false;
+            BeginSelection(e);
+            return;
+        }
         if (point.Properties.IsRightButtonPressed)
         {
             CancelDrag();
             int i=Hit(down);
-            if (ToolMode!=Tool.Calibrate && i>=0) Remove?.Invoke(i);
+            if (ToolMode is not (Tool.Calibrate or Tool.Select) && i>=0) Remove?.Invoke(i);
             return;
         }
         panStart=origin;
@@ -439,6 +472,7 @@ sealed class DrawingView : Control
         }
         if (!panning) down=cursor=Target(down,e.KeyModifiers,calibration);
         dragging=true;
+        capturedPointer=e.Pointer;
         e.Pointer.Capture(this);
         e.Handled=true;
     }
@@ -451,6 +485,11 @@ sealed class DrawingView : Control
             fit=false;
             origin=panStart+(cursor-down);
             Refresh();
+        }
+        else if(dragging && ToolMode==Tool.Select)
+        {
+            PreviewSelection(cursor,e.KeyModifiers);
+            InvalidateVisual();
         }
         else if(vertices.Count>0)
         {
@@ -476,9 +515,10 @@ sealed class DrawingView : Control
     {
         if (!dragging || sheet==null) return;
         dragging=false;
+        if(!panning && ToolMode==Tool.Select) CommitSelection(e.GetPosition(this),e.KeyModifiers);
         e.Pointer.Capture(null);
         InvalidateVisual();
-        if (panning) return;
+        if (panning || ToolMode==Tool.Select) return;
         var a=calibration ?? Pdf(down);
         cursor=Target(e.GetPosition(this),e.KeyModifiers,a);
         var b=Pdf(cursor);

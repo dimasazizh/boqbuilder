@@ -80,11 +80,16 @@ def cad_batches(paths):
 
 def model_folder():
     if getattr(sys,'frozen',False):
-        return Path(sys._MEIPASS)/'ocr-models'
+        return Path(os.environ.get('BOQ_OCR_HOME',sys._MEIPASS))/'ocr-models'
     return Path(sysconfig.get_path('purelib'))/'rapidocr_onnxruntime/models'
 
 
 def ocr_available():
+    if getattr(sys,'frozen',False) and 'BOQ_OCR_HOME' in os.environ:
+        root = model_folder().parent
+        if not all((root/name).is_file() for name in (
+                '.installed','onnxruntime/capi/onnxruntime_pybind11_state.pyd','onnxruntime/capi/onnxruntime.dll')):
+            return False
     return all(any(model_folder().glob(f'*{kind}*.onnx')) for kind in ('det','rec'))
 
 
@@ -143,18 +148,18 @@ def tiles(page,paths):
             yield (left,top,6),image
 
 
-def scan(page,paths,full=False,on_provider=None,on_failure=None):
+def scan(page,paths,full=False,on_provider=None,on_failure=None,use_gpu=True):
     """Yield progress strings. Closing the iterator cancels and removes temp tiles."""
     start = time.monotonic()
     if not ocr_available():
-        raise RuntimeError('OCR weights unavailable. Use Launch.cmd or an OCR-enabled build.')
+        raise RuntimeError('OCR unavailable. Install or repair OCR in Options → Features.')
     if paths:
         identity = repr([(p['rect'],p['items']) for p in paths]).encode()
     else:
         identity = page.parent.tobytes(no_new_id=True)
     digest = hashlib.sha256(identity).hexdigest()
     key = f'onnx-v4-1.4.4-r1-{digest}-{page.number}-{int(full)}.json'
-    cache = Path(os.environ.get('LOCALAPPDATA',Path.home()))/'BOQBuilder'/'ocr'
+    cache = Path(os.environ.get('BOQ_OCR_CACHE') or Path(os.environ.get('LOCALAPPDATA',Path.home()))/'BOQBuilder'/'ocr')
     entry = cache/key
     saved = read_cache(entry)
     if saved is not None:
@@ -178,7 +183,7 @@ def scan(page,paths,full=False,on_provider=None,on_failure=None):
             return []
         (folder/'tiles.json').write_text(json.dumps(locations))
         failures = []
-        for device in backends():
+        for device in (backends() if use_gpu else ('cpu',)):
             if device=='cpu' and failures and on_failure:
                 on_failure('OCR · CPU fallback · '+' / '.join(failures))
             try:

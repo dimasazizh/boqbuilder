@@ -5,12 +5,14 @@ using Avalonia.Media.Imaging;
 namespace BOQBuilder;
 
 record Bookmark(int Level, string Title, int Page);
-record Document(int Count, Bookmark[] Bookmarks, bool Ocr);
+record Document(int Count, Bookmark[] Bookmarks, bool Ocr, bool Legacy);
 record Sheet(double Width, double Height, int Angle, double Ratio, string Evidence, string[] Layers, double[] Segments);
 record Search(int Page, double[][] Hits);
 record Mark(string Subject, bool Line, double[] Coords, string Method = "", string Color = "#536578",
             string? Status = null, string? Code = null, string? Label=null, string? Layer=null, DateTimeOffset? Created=null)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Knot[]? Nodes {get;init;}
     public bool Area => !Line && Coords.Length>4;
     public bool Count => !Line && !Area;
 }
@@ -71,12 +73,35 @@ sealed class Engine : IDisposable
             info.ArgumentList.Add(Path.Combine(root,"engine.py"));
         }
         info.Environment["PYTHONIOENCODING"] = "utf-8";
+        info.Environment.Remove("BOQ_OCR_HOME");
+        if(OcrPackage.Current is { } package)
+            info.Environment["BOQ_OCR_HOME"]=package.Location;
         info.Environment["BOQ_MODEL_HOME"] = ModelHome;
+        info.Environment["BOQ_OCR_CACHE"] = DataFolders.Current.Cache;
         return info;
     }
 
-    internal static readonly string ModelHome=Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"BOQBuilder","training");
+    internal static string ModelHome=>DataFolders.Current.Models;
+    internal async Task SyncFolders()
+    {
+        if(process!=null) await Ask<bool>(new {op="model_home",folder=ModelHome,
+            cache=DataFolders.Current.Cache,ocrHome=OcrPackage.Current?.Location});
+    }
+    public async Task SetHome(string folder)
+    {
+        if(folder!=DataFolders.Default.Models && !File.Exists(Path.Combine(folder,".boq-library"))
+           && Directory.EnumerateFileSystemEntries(folder).Any())
+            folder=Path.Combine(folder,"BOQBuilder Models");
+        Directory.CreateDirectory(folder);
+        if(folder!=DataFolders.Default.Models && !File.Exists(Path.Combine(folder,".boq-library")))
+        {
+            if(Directory.EnumerateFileSystemEntries(folder).Any())
+                throw new IOException("Choose an empty folder or an existing BOQBuilder library.");
+            File.WriteAllText(Path.Combine(folder,".boq-library"),"BOQBuilder");
+        }
+        (DataFolders.Current with {Models=folder}).Save();
+        await SyncFolders();
+    }
 
     Process Start()
     {

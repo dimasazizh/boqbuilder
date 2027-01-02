@@ -1,0 +1,30 @@
+UI Changes:
+MARKUP LIST PANEL
+1. Put vertical bar on the markup list panel always on top. Currently it sits on the very far edge of the column making us scroll horizontally to the very right side to use it. Fix it.
+2. Clicking the arrow group of markup panel doesn't expand/collapse the group. Clicking the text does.
+3. Remove the hide button of the markup panel
+
+MAIN UI
+1. Add selection cursor button on the right side of hand button. It allows selection of markup in the drawing and manipulation of markup points/handles just like bluebeam revu.
+2. Export pdf+csv button change to Export. Make it green, and put it on the right side of auto trace button. It now opens a new exporting pop up window for allowing to export pdf, csv, or both (make them checklist). Also add checklist option to the window for multipage pdf to allow export as single file like the source file (make it default option). Leaving it uncheck would export as separate files.
+3. AUTO TRACE button now also opens a new pop up window. We can select models to be used, add "Use GPU acceleration" checklist option and tooltip info for it. Reposition Entire Document drop down list here in this window. Combine the auto tracing progress pop up window to here, put it below all. Add text list panel filled with logs below, progress bar above it. Add START and STOP button on the very bottom.
+4. Remove Entire Document drop down list, training folder, train model, model library buttons in the main UI. In place, add Tracing Model Manager. Combine inside here training folder, train model, model library functionallities. We can add model library, remove, rename, select where we save model library. Below it a file structure tree of selected model (name of the model, files we use in that model). We can individually remove file from selected model.
+5. Turn Feature Manager to full Options. Make vertical tabs, put Features and Themes inside it.
+6. Group PDF marks with Labels and Leaders
+
+
+MARKUP MANIPULATION
+1. Selection cursor can select multiple individual points/handles by pressing shift+LMB and deselect with shift+RMB. Escape would deselect all.
+2. Points/handles can now be transformed into a curve, sharp curve (one side curvy and the other hard edge), or hard points/edges. We can manipulate the curve using Bezier handles like photoshop,
+3. Enable right click context menu while using selection cursor. It can add and remove points/handles, change to curve/sharp curve/hard edges. Moving points/handle would snap to lines/objects. Retains multiple selections of points/handles.
+4. Enable mouse click-drag to select multiple markups. Normal behavior would keep adding to selection. Holding ctrl would substract selection.
+
+GENERAL UI CHANGES
+1. Pressing escape would close pop up window or cancel/stop operation (need confirmation first)
+2. Increase the vertical spacing between sidebar icons a bit. Don't make them change position / jump up-down while being active. Add clear border between icons area and its containment area.
+3. Sidebar collapse retains the icon area.
+4. Set scale sidebar: align the values text box sizes and vertical positions. Reintroduce X label when separate Y scale is active. Keep text box alignment when the label is active. Add ":" after X and Y label.
+5. Find in pdf: add include Labels and Leaders checklist. Reduce vertical spacing between results
+
+OPTIONS POP UP WINDOW
+1. Reduce the tabs title text size to common text size. Add icons before the text, make them align neatly vertically. Introduce border between the tab title area and the tabs containment
